@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/ent"
@@ -20,6 +21,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/task"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/library/scrape"
+	"github.com/ppxb/miyabi/internal/logging"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -88,6 +90,69 @@ func loadTestSetting[T any](ctx context.Context, db *ent.Client, key string) (T,
 		return value, false, err
 	}
 	return value, true, nil
+}
+
+func TestInfoReusesCacheStatsWithinTTL(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	base := time.Unix(1700000000, 0)
+	service.now = func() time.Time { return base }
+	dataArtwork(t, service, 1)
+
+	first, err := service.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Cache.EntryCount != 3 {
+		t.Fatalf("initial cache entries = %d", first.Cache.EntryCount)
+	}
+
+	dataArtwork(t, service, 2)
+	cached, err := service.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.Cache.EntryCount != first.Cache.EntryCount {
+		t.Fatalf("stats were rescanned before the TTL: %+v", cached.Cache)
+	}
+
+	service.now = func() time.Time { return base.Add(statsTTL + time.Second) }
+	refreshed, err := service.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Cache.EntryCount != first.Cache.EntryCount+3 {
+		t.Fatalf("stats were not rescanned after the TTL: %+v", refreshed.Cache)
+	}
+
+	dataArtwork(t, service, 3)
+	forced, err := service.RefreshInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forced.Cache.EntryCount != first.Cache.EntryCount+6 {
+		t.Fatalf("refresh did not rescan the cache: %+v", forced.Cache)
+	}
+}
+
+func TestLogMetaAndTail(t *testing.T) {
+	service := dataFixture(t)
+	path := logging.Path(service.directory)
+	content := "first\nsecond\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	meta, err := service.LogMeta(t.Context())
+	if err != nil || meta.Path != path || meta.SizeBytes != int64(len(content)) || meta.ModTime.IsZero() {
+		t.Fatalf("log meta = %+v err=%v", meta, err)
+	}
+
+	info, err := service.Logs(t.Context(), 500)
+	if err != nil || info.SizeBytes != meta.SizeBytes || len(info.Lines) != 2 ||
+		info.Lines[0] != "first" || info.Lines[1] != "second" {
+		t.Fatalf("log tail = %+v err=%v", info, err)
+	}
 }
 
 func TestDataCleanupPreservesAllLibraryAndUnfinishedTaskReferences(t *testing.T) {

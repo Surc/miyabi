@@ -20,6 +20,7 @@ const descriptions: Record<string, string> = {
   javdb: '社区来源，补充影片资料与封面',
   javbus: '社区来源，补充影片资料与封面',
   jav321: '社区来源，补充影片资料与封面',
+  avmoo: '社区来源，补充影片资料、演员头像与图片',
   tokyohot: '官方封面、预览图和影片资料',
   heydouga: '官方封面、预览图和影片资料',
   caribbeancom: '官方封面、预览图和影片资料',
@@ -39,6 +40,7 @@ const descriptions: Record<string, string> = {
 
 const actorDescriptions: Record<string, string> = {
   'av-league': '演员个性化数据来源',
+  'minnano-av': '演员资料与头像补充来源',
   gfriends: '演员头像来源'
 }
 
@@ -47,7 +49,7 @@ export function ScrapingSection() {
   const update = useUpdateScrapingSources()
   return (
     <SettingsSection
-      icon={<ScanSearchIcon className="size-4" />}
+      icon={<ScanSearchIcon />}
       title="影片刮削"
       description="以下来源补充图片及缺失资料（需要代理）。"
     >
@@ -67,7 +69,7 @@ export function ActorSourcesSection() {
   const update = useUpdateActorSources()
   return (
     <SettingsSection
-      icon={<UserRoundIcon className="size-4" />}
+      icon={<UserRoundIcon />}
       title="演员数据源"
       description="以下来源补充演员档案与图片（需要代理）。"
     >

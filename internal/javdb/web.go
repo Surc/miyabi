@@ -120,7 +120,7 @@ func fetchWebDocument(ctx context.Context, client netx.FingerprintHTTPClient, ad
 		_, _ = io.CopyN(io.Discard, response.Body, 4096)
 		return nil, &HTTPError{
 			StatusCode: response.StatusCode,
-			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: domain.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now()),
 		}
 	}
 	if contentType := response.Header.Get("Content-Type"); contentType != "" {

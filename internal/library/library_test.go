@@ -111,26 +111,20 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	if page.Source == nil || *page.Source != payload.Source || page.Total != 2 || page.HasMore || len(page.Movies) != 2 {
 		t.Fatalf("library statistics escaped the mounted source: %#v", page)
 	}
-	// One file query counts the scoped movies, one flags which of the page's
-	// movies have files in a 115 source for the source badge, and one reads the
-	// page's file names for the Chinese-subtitle badge; a single subtitle query
-	// covers sidecar subtitle names. All are batched per page, so the count is
-	// constant regardless of the number of cards. Mounts and scope come from one
+	// One file query counts the scoped movies and one derives the source,
+	// subtitle, uncensored and cracked badges; a single subtitle query covers
+	// sidecar subtitle names. All are batched per page, so the count is constant
+	// regardless of the number of cards. Mounts and scope come from one
 	// PanAccount query per page, never a per-card read.
-	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.FileQuery": 3, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 1, "*ent.TagQuery": 1, "*ent.ActorQuery": 1}
+	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.FileQuery": 2, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 1, "*ent.ActorQuery": 1}
 	if !reflect.DeepEqual(queries, wantQueries) {
 		t.Fatalf("library cards made redundant queries: %#v", queries)
 	}
 	for _, item := range page.Movies {
 		if item.ID == film.ID {
-			wantTags := []Tag{
-				{ID: tagA.ID, Provider: "javdb", SourceID: tagA.SourceID, Name: tagA.Name, NameZHT: "字幕漢化"},
-				{ID: tagB.ID, Provider: "javdb", SourceID: tagB.SourceID, Name: tagB.Name},
-			}
 			if item.Title != film.Title || item.Cover == nil || *item.Cover != "/cover" ||
-				item.ScrapeStatus != movie.ScrapeStatusDone ||
-				!reflect.DeepEqual(item.Tags, wantTags) {
-				t.Fatalf("card lost or reordered catalogue data: %#v", item)
+				item.ScrapeStatus != movie.ScrapeStatusDone || len(item.Tags) != 0 {
+				t.Fatalf("card lost catalogue data or preloaded unused tags: %#v", item)
 			}
 			if item.ReleaseDate != "2026-09-12" || item.Duration != 125 || item.Rating != 9 || item.Fanart != "/api/library/artwork/fanart" ||
 				!reflect.DeepEqual(item.Maker, &Entity{ID: "maker-id", Name: "Studio"}) ||
@@ -173,6 +167,37 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	}
 	if beyond, err := lib.Movies(ctx, 3, 1); err != nil || beyond.Movies == nil || len(beyond.Movies) != 0 || beyond.HasMore {
 		t.Fatalf("out-of-range page: %#v, %v", beyond, err)
+	}
+}
+
+func TestLibraryListingReusesTheRecentTotalCount(t *testing.T) {
+	lib, _, payload := libraryFixture(t)
+	ctx := t.Context()
+	database := lib.database
+	film := database.Movie.Create().SetCode("CACHE-001").SaveX(ctx)
+	database.File.Create().SetFileID("cache-file").SetName("cache.mp4").SetSize(1).
+		SetAccountID(payload.Source.AccountID).SetRootID(payload.Source.Directory.ID).SetMovieID(film.ID).ExecX(ctx)
+
+	var fileQueries int
+	database.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+			if _, ok := query.(*ent.FileQuery); ok {
+				fileQueries++
+			}
+			return next.Query(ctx, query)
+		})
+	}))
+
+	for attempt := 0; attempt < 2; attempt++ {
+		page, err := lib.Movies(ctx, 1, 20)
+		if err != nil || page.Total != 1 || len(page.Movies) != 1 {
+			t.Fatalf("attempt %d: %+v err=%v", attempt, page, err)
+		}
+	}
+	// The first page counts the scoped movies and derives the badges; the
+	// second reuses the cached total and only reads the card files.
+	if fileQueries != 3 {
+		t.Fatalf("expected 3 file queries across two pages, got %d", fileQueries)
 	}
 }
 
@@ -223,7 +248,7 @@ func TestLibraryPageKeepsEmptyAndUnmatchedSourcesUsable(t *testing.T) {
 	}
 }
 
-func TestLibraryOrdersBy115UploadTimeAndFlagsCloudSource(t *testing.T) {
+func TestLibraryOrdersByCreatedAtAndFlagsCloudSource(t *testing.T) {
 	lib, _, payload := libraryFixture(t)
 	ctx := t.Context()
 	base := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -233,14 +258,13 @@ func TestLibraryOrdersBy115UploadTimeAndFlagsCloudSource(t *testing.T) {
 			SetAccountID(account).SetRootID(root).SetUploadTime(uploadTime).SetMovieID(film.ID).SetCreatedAt(created).ExecX(ctx)
 		return film.ID
 	}
-	// upload_time is the 115 upload timestamp, so it must drive the order even
-	// when the local scan created the movie row later.
+	// The default listing orders every movie by when it entered the library,
+	// regardless of source; the upstream upload time does not reorder anything.
 	lowUpload := create("LOW-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 100, base.Add(10*time.Hour))
 	highUpload := create("HIGH-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 900, base)
-	// Local titles have no 115 file and rank after every 115 title.
 	local := create("LOC-001", domain.LocalAccountID, "local", 999999, base.Add(20*time.Hour))
 	// A 115-account file outside the mounted root stays local: it must not be
-	// badged as 115 nor take a 115 upload time.
+	// badged as 115.
 	stray := create("STRAY-001", domain.LocalAccountID, "local", 1, base.Add(6*time.Hour))
 	lib.database.File.Create().SetFileID("stray-cloud").SetName("stray.mp4").SetSize(1).
 		SetAccountID(payload.Source.AccountID).SetRootID("other-root").SetUploadTime(9999999).SetMovieID(stray).ExecX(ctx)
@@ -252,7 +276,7 @@ func TestLibraryOrdersBy115UploadTimeAndFlagsCloudSource(t *testing.T) {
 	if page.Total != 4 || len(page.Movies) != 4 {
 		t.Fatalf("unexpected page: %+v", page)
 	}
-	wantOrder := []int{highUpload, lowUpload, local, stray}
+	wantOrder := []int{local, lowUpload, stray, highUpload}
 	for i, movie := range page.Movies {
 		if movie.ID != wantOrder[i] {
 			t.Fatalf("order[%d] = %d, want %d (%+v)", i, movie.ID, wantOrder[i], page.Movies)
@@ -310,6 +334,9 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	m2 := createMovie("BRW-002", "Beta", 3.6, "2026-03-05", "maker-2", "Studio Two", "", false, tagADup)
 	m3 := createMovie("BRW-003", "Gamma", 5.0, "2026-02-01", "maker-3", "Studio Three", "Series Two", false, tagB)
 	m4 := createMovie("LOC-001", "Delta", 0, "", "", "", "", true)
+	db.Movie.UpdateOneID(m1).SetScrapeStatus(movie.ScrapeStatusDone).ExecX(ctx)
+	db.Movie.UpdateOneID(m2).SetScrapeStatus(movie.ScrapeStatusFailed).ExecX(ctx)
+	db.Movie.UpdateOneID(m3).SetScrapeStatus(movie.ScrapeStatusDone).ExecX(ctx)
 
 	ids := func(page Page) []int {
 		result := make([]int, len(page.Movies))
@@ -343,13 +370,19 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 		t.Fatalf("source=local: %+v err=%v", local, err)
 	}
 
-	byTag, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, TagNames: []string{"A tag"}})
-	if err != nil || byTag.Total != 2 {
-		t.Fatalf("tag filter: %+v err=%v", byTag, err)
+	done, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, ScrapeStatus: "done"})
+	if err != nil || done.Total != 2 || !containsID(ids(done), m1) || !containsID(ids(done), m3) {
+		t.Fatalf("status=done: %v err=%v", ids(done), err)
 	}
-	if !containsID(ids(byTag), m1) || !containsID(ids(byTag), m2) {
-		t.Fatalf("tag filter must match same-named tags across sources: %v", ids(byTag))
+	pending, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, ScrapeStatus: "pending"})
+	if err != nil || pending.Total != 1 || pending.Movies[0].ID != m4 {
+		t.Fatalf("status=pending: %v err=%v", ids(pending), err)
 	}
+	failed, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, ScrapeStatus: "failed"})
+	if err != nil || failed.Total != 1 || failed.Movies[0].ID != m2 {
+		t.Fatalf("status=failed: %v err=%v", ids(failed), err)
+	}
+
 	byActor, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, ActorNames: []string{"X actor"}})
 	if err != nil || byActor.Total != 1 || byActor.Movies[0].ID != m1 {
 		t.Fatalf("actor filter: %+v err=%v", byActor, err)
@@ -388,7 +421,7 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	if err != nil || clamped.Page != 2 || len(clamped.Movies) != 2 || clamped.HasMore {
 		t.Fatalf("clamped page: %+v err=%v", clamped, err)
 	}
-	bogus, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Sort: "nope", Source: "nope"})
+	bogus, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Sort: "nope", Source: "nope", ScrapeStatus: "nope"})
 	if err != nil || bogus.Total != 4 {
 		t.Fatalf("bogus filters fallback: %+v err=%v", bogus, err)
 	}
@@ -403,9 +436,6 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	filterOptions, err := lib.FilterOptions(ctx)
 	if err != nil {
 		t.Fatalf("filter options: %v", err)
-	}
-	if !reflect.DeepEqual(canvas(filterOptions.Tags), []string{"A tag", "B tag"}) {
-		t.Fatalf("tag options: %v", canvas(filterOptions.Tags))
 	}
 	if !reflect.DeepEqual(canvas(filterOptions.Actors), []string{"X actor"}) {
 		t.Fatalf("actor options: %v", canvas(filterOptions.Actors))

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -22,6 +23,44 @@ import (
 type SubtitlePayload struct {
 	MovieID int                 `json:"movie_id"`
 	Target  subtitlemeta.Target `json:"target"`
+}
+
+// Each complete version has its own subtitle target. Whole-movie subtitles
+// never attach to fragments, including an isolated single remaining disc.
+func (service *Service) subtitleTask(input MetadataPayload, videos []pan.File) *SubtitleTask {
+	if service.subtitles == nil {
+		return nil
+	}
+	return service.subtitleTaskWithConfig(input, videos, service.exportConfig())
+}
+
+func (service *Service) subtitleTaskWithConfig(input MetadataPayload, videos []pan.File, cfg export.Config) *SubtitleTask {
+	plan, err := export.PlanVideos(input.Code, videos)
+	if err != nil {
+		return nil
+	}
+	task := &SubtitleTask{MovieID: input.MovieID}
+	for _, video := range plan {
+		if video.Part != 0 {
+			continue
+		}
+		target := subtitlemeta.Target{
+			Dir:           filepath.Join(export.EmbyMovieDir(cfg.EmbyDir, input.Code), video.Dir),
+			Stem:          video.Stem,
+			Code:          input.Code,
+			FileID:        video.File.ID,
+			Uncensored:    subtitlemeta.IsUncensored(video.File.Name),
+			HardSubtitled: subtitlemeta.HasHardSubtitle(video.File.Name),
+		}
+		if len(plan) > 1 {
+			target.Version = subtitlemeta.DetectVersion(video.File.Name)
+		}
+		task.Targets = append(task.Targets, target)
+	}
+	if len(task.Targets) == 0 {
+		return nil
+	}
+	return task
 }
 
 // queueSubtitlesTx is part of the movie publication transaction. A crash before

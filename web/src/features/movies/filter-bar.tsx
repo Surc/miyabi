@@ -24,7 +24,15 @@ const SORT_OPTIONS = [
 const SOURCE_OPTIONS = [
   { value: 'all', label: '全部来源' },
   { value: '115', label: '115' },
+  { value: 'guangya', label: '光鸭' },
   { value: 'local', label: '本地' }
+] as const
+
+const STATUS_OPTIONS = [
+  { value: 'all', label: '全部状态' },
+  { value: 'done', label: '已刮削' },
+  { value: 'pending', label: '待刮削' },
+  { value: 'failed', label: '刮削失败' }
 ] as const
 
 export function MovieFilterBar({
@@ -34,24 +42,27 @@ export function MovieFilterBar({
 }: {
   options?: LibraryFilterOptions
   value: MoviesFilter
-  onChange: (next: MoviesFilter) => void
+  onChange: (next: MoviesFilter, options?: { replace?: boolean }) => void
 }) {
-  const [query, setQuery] = useDebouncedSearch(value.q, q => onChange({ ...value, q }))
+  const [query, setQuery] = useDebouncedSearch(value.q, q =>
+    onChange({ ...value, q }, { replace: true })
+  )
 
   const sortValue = value.sort ?? 'recent'
   const sourceValue = value.source ?? 'all'
+  const statusValue = value.status ?? 'all'
 
   const hasFilters =
     Boolean(value.q) ||
     Boolean(value.source) ||
-    (value.tagNames?.length ?? 0) > 0 ||
+    Boolean(value.status) ||
     (value.actorNames?.length ?? 0) > 0 ||
     (value.makerNames?.length ?? 0) > 0 ||
     (value.seriesNames?.length ?? 0) > 0
 
   const reset = () => {
     setQuery('')
-    onChange({ sort: value.sort })
+    onChange({ sort: value.sort }, { replace: true })
   }
 
   return (
@@ -71,7 +82,7 @@ export function MovieFilterBar({
           onChange({ ...value, sort: (next ?? 'recent') as MoviesFilter['sort'] })
         }
       >
-        <SelectTrigger className="w-32">
+        <SelectTrigger>
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="start">
@@ -95,7 +106,7 @@ export function MovieFilterBar({
           })
         }
       >
-        <SelectTrigger className="w-28">
+        <SelectTrigger>
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="start">
@@ -109,12 +120,30 @@ export function MovieFilterBar({
         </SelectContent>
       </Select>
 
-      <FilterMultiSelect
-        label="标签"
-        options={options?.tags ?? []}
-        value={value.tagNames ?? []}
-        onChange={next => onChange({ ...value, tagNames: next.length ? next : undefined })}
-      />
+      <Select
+        items={STATUS_OPTIONS}
+        value={statusValue}
+        onValueChange={next =>
+          onChange({
+            ...value,
+            status: next === 'all' ? undefined : (next as MoviesFilter['status'])
+          })
+        }
+      >
+        <SelectTrigger>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent align="start">
+          <SelectGroup>
+            {STATUS_OPTIONS.map(option => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+
       <FilterMultiSelect
         label="演员"
         options={options?.actors ?? []}
@@ -136,7 +165,7 @@ export function MovieFilterBar({
 
       {hasFilters ? (
         <Button type="button" variant="ghost" onClick={reset}>
-          <XIcon className="size-4" />
+          <XIcon />
           清除
         </Button>
       ) : null}

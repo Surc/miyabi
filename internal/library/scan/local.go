@@ -236,7 +236,9 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 				info:     group.info,
 			}
 			candidate.fingerprint = localFingerprint(candidate, media)
-			if candidate.fingerprint == indexed[rel] {
+			previousFingerprint, known := indexed[rel]
+			candidate.indexed = known
+			if candidate.fingerprint == previousFingerprint {
 				continue
 			}
 			batch = append(batch, candidate)

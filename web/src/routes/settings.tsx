@@ -1,7 +1,7 @@
 import { createFileRoute, Link, Outlet, useLocation } from '@tanstack/react-router'
 import {
-  BellIcon,
   DatabaseIcon,
+  DownloadIcon,
   HardDriveIcon,
   NetworkIcon,
   Share2Icon,
@@ -17,10 +17,10 @@ const SETTINGS_NAV = [
   { to: '/settings', label: '常规', icon: SlidersHorizontalIcon },
   { to: '/settings/sources', label: '源管理', icon: HardDriveIcon },
   { to: '/settings/metadata', label: '元数据', icon: TagsIcon },
-  { to: '/settings/data', label: '数据', icon: DatabaseIcon },
+  { to: '/settings/data', label: '数据和任务', icon: DatabaseIcon },
   { to: '/settings/outputs', label: '输出目标', icon: Share2Icon },
   { to: '/settings/network', label: '网络', icon: NetworkIcon },
-  { to: '/settings/subscription', label: '订阅', icon: BellIcon }
+  { to: '/settings/download', label: '下载', icon: DownloadIcon }
 ] as const
 
 export const Route = createFileRoute('/settings')({
@@ -48,6 +48,7 @@ function SettingsLayout() {
               <Link
                 key={item.to}
                 to={item.to}
+                aria-current={active ? 'page' : undefined}
                 className={cn(
                   'flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm whitespace-nowrap transition-colors',
                   active

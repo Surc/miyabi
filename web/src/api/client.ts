@@ -18,7 +18,7 @@ export function isJavDBLoginRequired(error: unknown): boolean {
 }
 
 export function describeApiError(error: unknown): string {
-  if (isPanUnauthorized(error)) return '115 登录已失效，请前往设置重新登录。'
+  if (isPanUnauthorized(error)) return '网盘登录已失效，请前往设置重新登录。'
   if (isJavDBLoginRequired(error)) return '请在设置中登录 JavDB 后重试。'
   return error instanceof ApiError ? error.message : '请检查后端服务和网络后重试。'
 }
@@ -79,13 +79,14 @@ export function notifyUnauthorized(): void {
 }
 
 // JavDB CDN hosts are not reachable from every browser network, so images go through the backend.
-export function imageURL(source: string) {
+export function imageURL(source: string, width?: number) {
   if (/^\/api\/extensions\/browse\/movies\/[^/?#]+\/image$/.test(source)) return source
   if (source.startsWith('/api/library/artwork/')) return source
   if (source.startsWith('/api/actors/')) return source
-  if (/^\/api\/library\/movies\/\d+\/previews\/\d+(?:\?v=\d+)?$/.test(source)) return source
+  if (/^\/api\/library\/movies\/\d+\/previews\/\d+(?:\?v=\d+(?:&thumb=1)?)?$/.test(source))
+    return source
   // Invalidate the encoded image responses cached before the backend decoded them.
-  return `/api/image?v=3&url=${encodeURIComponent(source)}`
+  return `/api/image?v=3&url=${encodeURIComponent(source)}${width ? `&w=${width}` : ''}`
 }
 
 function requestJSON<T>(path: string, method: 'POST' | 'PATCH' | 'PUT', body: unknown): Promise<T> {

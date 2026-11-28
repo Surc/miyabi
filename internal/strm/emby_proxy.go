@@ -280,7 +280,7 @@ func (p *embyProxy) rememberSource(key embyPlaybackKey, raw string) {
 			entry.lastUse = now
 			return
 		}
-	} else if len(p.sources) >= streamCacheLimit {
+	} else if len(p.sources) >= embyPlaybackLimit {
 		var oldest embyPlaybackKey
 		var lastUse time.Time
 		for candidate, entry := range p.sources {

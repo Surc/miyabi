@@ -124,6 +124,7 @@ var (
 		{Name: "skill", Type: field.TypeString, Nullable: true},
 		{Name: "debut_date", Type: field.TypeString, Nullable: true},
 		{Name: "source_url", Type: field.TypeString, Nullable: true},
+		{Name: "source_urls", Type: field.TypeJSON, Nullable: true},
 		{Name: "enriched_at", Type: field.TypeTime, Nullable: true},
 	}
 	// ActorProfilesTable holds the schema information for the "actor_profiles" table.
@@ -300,6 +301,11 @@ var (
 				Columns: []*schema.Column{MoviesColumns[1], MoviesColumns[0]},
 			},
 			{
+				Name:    "movie_release_date_id",
+				Unique:  false,
+				Columns: []*schema.Column{MoviesColumns[8], MoviesColumns[0]},
+			},
+			{
 				Name:    "movie_rating10_id",
 				Unique:  false,
 				Columns: []*schema.Column{MoviesColumns[17], MoviesColumns[0]},
@@ -360,6 +366,7 @@ var (
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "account_id", Type: field.TypeString, Unique: true},
+		{Name: "provider", Type: field.TypeString, Default: "115"},
 		{Name: "access_token", Type: field.TypeString, Default: ""},
 		{Name: "refresh_token", Type: field.TypeString, Default: ""},
 		{Name: "expires_at", Type: field.TypeTime, Nullable: true},
@@ -411,16 +418,15 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "kind", Type: field.TypeEnum, Enums: []string{"movie", "actor"}, Default: "movie"},
 		{Name: "target_id", Type: field.TypeString},
+		{Name: "fanza_id", Type: field.TypeString, Default: ""},
+		{Name: "javdb_id", Type: field.TypeString, Default: ""},
 		{Name: "code", Type: field.TypeString, Default: ""},
 		{Name: "title", Type: field.TypeString, Default: ""},
 		{Name: "cover", Type: field.TypeString, Default: ""},
 		{Name: "release_date", Type: field.TypeString, Default: ""},
 		{Name: "origin_id", Type: field.TypeInt, Nullable: true},
-		{Name: "auto_download", Type: field.TypeBool, Default: true},
 		{Name: "status", Type: field.TypeEnum, Enums: []string{"waiting", "added", "stale", "active", "paused"}, Default: "waiting"},
 		{Name: "cursor", Type: field.TypeString, Default: ""},
-		{Name: "hash", Type: field.TypeString, Default: ""},
-		{Name: "task_id", Type: field.TypeInt, Nullable: true},
 		{Name: "next_check_at", Type: field.TypeTime, Nullable: true},
 		{Name: "last_checked_at", Type: field.TypeTime, Nullable: true},
 		{Name: "checks", Type: field.TypeInt, Default: 0},
@@ -440,7 +446,7 @@ var (
 			{
 				Name:    "subscription_status_next_check_at",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[11], SubscriptionsColumns[15]},
+				Columns: []*schema.Column{SubscriptionsColumns[12], SubscriptionsColumns[14]},
 			},
 		},
 	}

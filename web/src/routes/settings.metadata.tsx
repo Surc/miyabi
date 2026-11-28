@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 
+import { Separator } from '@/components/ui/separator'
 import { MagnetSourcesSection } from '@/features/settings/magnet-sources-section'
 import { ActorSourcesSection } from '@/features/settings/scraping-section'
 import { JavDBSessionSection } from '@/features/settings/extensions/javdb-session'
@@ -16,7 +17,9 @@ function SettingsMetadataPage() {
     <SettingsCard>
       <JavDBSessionSection />
       <ScrapingSettings />
+      <Separator />
       <ActorSourcesSection />
+      <Separator />
       <MagnetSourcesSection />
       <SubtitleSection />
     </SettingsCard>

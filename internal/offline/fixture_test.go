@@ -295,12 +295,21 @@ type stubCatalogue struct {
 	ed2k    map[string][]domain.ED2KResource
 }
 
-func (s *stubCatalogue) ED2KResources(_ context.Context, movieID string, page int) (domain.ED2KPage, error) {
-	return domain.ED2KPage{Items: s.ed2k[movieID], Page: page}, nil
+func (s *stubCatalogue) HasMagnet(_ context.Context, movieID, hash string) (bool, error) {
+	for _, magnet := range s.magnets[movieID] {
+		if strings.EqualFold(magnet.Hash, hash) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
-func (s *stubCatalogue) CatalogueMagnets(ctx context.Context, movieID string) ([]domain.Magnet, error) {
-	return s.magnets[movieID], nil
+func (s *stubCatalogue) MovieCode(_ context.Context, movieID string) (string, error) {
+	return s.movies[movieID].Code, nil
+}
+
+func (s *stubCatalogue) ED2KResources(_ context.Context, movieID string, page int) (domain.ED2KPage, error) {
+	return domain.ED2KPage{Items: s.ed2k[movieID], Page: page}, nil
 }
 
 func (s *stubCatalogue) CatalogueMagnetsByCode(ctx context.Context, code string) ([]domain.Magnet, error) {
@@ -315,22 +324,6 @@ func (s *stubCatalogue) CatalogueMagnetsByCode(ctx context.Context, code string)
 		}
 	}
 	return nil, nil
-}
-
-func (s *stubCatalogue) HasMagnet(ctx context.Context, movieID, hash string) (bool, error) {
-	for _, m := range s.magnets[movieID] {
-		if strings.EqualFold(m.Hash, hash) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (s *stubCatalogue) MovieCode(ctx context.Context, movieID string) (string, error) {
-	if m, ok := s.movies[movieID]; ok {
-		return m.Code, nil
-	}
-	return "", nil
 }
 
 const (

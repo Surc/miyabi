@@ -7,6 +7,7 @@ type TaskInfo struct {
 	MovieID       int           `json:"movie_id,omitempty"`
 	Code          string        `json:"code,omitempty"`
 	Rebuild       bool          `json:"rebuild,omitempty"`
+	BulkRescrape  bool          `json:"bulk_rescrape,omitempty"`
 	ID            int           `json:"id"`
 	Type          string        `json:"type"`
 	Status        string        `json:"status"`
@@ -21,6 +22,4 @@ type TaskInfo struct {
 	Source        LibrarySource `json:"source"`
 	Scan          ScanProgress  `json:"scan"`
 	OfflineTaskID int           `json:"offline_task_id,omitempty"`
-	// Batch is set for subscription batch tasks, which have no scan payload.
-	Batch *SubscriptionBatch `json:"batch,omitempty"`
 }

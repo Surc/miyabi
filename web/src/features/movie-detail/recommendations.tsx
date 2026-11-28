@@ -9,7 +9,8 @@ export function MovieRecommendations({
   title: string
   movies: MovieReference[]
 }) {
-  const visible = (movies ?? []).slice(0, 8)
+  // One row per section: extra cards only add cover loads inside the dialog.
+  const visible = (movies ?? []).slice(0, 4)
   if (visible.length === 0) return null
 
   return (
@@ -17,7 +18,7 @@ export function MovieRecommendations({
       <h2 className="text-xl font-semibold">{title}</h2>
       <MovieGridLayout>
         {visible.map(movie => (
-          <DiscoverMovieCard key={movie.id} movie={referenceMovie(movie)} />
+          <DiscoverMovieCard key={movie.id} movie={referenceMovie(movie)} hideState />
         ))}
       </MovieGridLayout>
     </section>

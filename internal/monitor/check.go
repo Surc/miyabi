@@ -10,89 +10,108 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
-	"github.com/ppxb/miyabi/internal/magnet"
 )
 
 const (
 	retryInterval     = time.Hour
-	movieBatchSize    = 10
 	actorBatchSize    = 5
 	requestGap        = 2 * time.Second
 	actorFeedPageSize = 40
 )
 
-// Check drains subscriptions due at the start of this run in small, alternating
-// movie and actor pages. The scheduler runs checks serially, with paced requests.
+// Check drains the actor subscriptions due at the start of this run in small
+// pages, recording their new works. The scheduler runs checks serially, with
+// paced requests.
 func (service *Service) Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
+	if err := service.dropUntracked(ctx); err != nil {
+		return fmt.Errorf("drop untracked subscriptions: %w", err)
+	}
 	cfg := service.config(ctx)
-	picker := magnet.NewPicker(cfg.Preferences)
 	requests := 0
-	pace := func() error {
-		if requests > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(requestGap):
-			}
-		}
-		requests++
-		return nil
-	}
-
 	cutoff := time.Now()
-	groups := []struct {
-		kind   subscription.Kind
-		status subscription.Status
-		limit  int
-		after  *ent.Subscription
-		done   bool
-	}{
-		{kind: subscription.KindMovie, status: subscription.StatusWaiting, limit: movieBatchSize},
-		{kind: subscription.KindActor, status: subscription.StatusActive, limit: actorBatchSize},
-	}
+	var after *ent.Subscription
 	var checkErrors []error
 	for {
-		more := false
-		for i := range groups {
-			group := &groups[i]
-			if group.done {
-				continue
+		records, err := service.dueSubscriptions(ctx, subscription.KindActor, subscription.StatusActive, cutoff, after, actorBatchSize)
+		if err != nil {
+			return errors.Join(append(checkErrors, err)...)
+		}
+		for _, record := range records {
+			if requests > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(requestGap):
+				}
 			}
-			records, err := service.dueSubscriptions(ctx, group.kind, group.status, cutoff, group.after, group.limit)
-			if err != nil {
-				return errors.Join(append(checkErrors, err)...)
-			}
-			group.done = len(records) < group.limit
-			more = more || !group.done
-			if len(records) > 0 {
-				group.after = records[len(records)-1]
-			}
-			for _, record := range records {
-				if err := pace(); err != nil {
+			requests++
+			if err := service.checkActor(ctx, record, cfg.CheckTime); err != nil {
+				if ctx.Err() != nil {
 					return err
 				}
-				if group.kind == subscription.KindMovie {
-					err = service.checkMovie(ctx, record, picker, cfg.CheckTime)
-				} else {
-					err = service.checkActor(ctx, record, cfg.CheckTime)
-				}
-				if err != nil {
-					if ctx.Err() != nil {
-						return err
-					}
-					checkErrors = append(checkErrors, err)
-				}
+				checkErrors = append(checkErrors, err)
 			}
 		}
-		if !more {
-			break
+		if len(records) < actorBatchSize {
+			return errors.Join(checkErrors...)
+		}
+		after = records[len(records)-1]
+	}
+}
+
+// dropUntracked deletes actor subscriptions no source can check, such as those
+// recorded by JavDB actor id before following moved to library actors, and
+// the works no followed actor owns any more. A subscription that still maps to
+// a library actor is kept even before its source ids are resolved, so a fresh
+// follow survives until the background check records them.
+func (service *Service) dropUntracked(ctx context.Context) error {
+	untracked, err := service.database.Subscription.Query().
+		Where(subscription.KindEQ(subscription.KindActor), subscription.FanzaIDEQ(""), subscription.JavdbIDEQ("")).All(ctx)
+	if err != nil {
+		return fmt.Errorf("query untracked subscriptions: %w", err)
+	}
+	legacy := make([]int, 0, len(untracked))
+	for _, record := range untracked {
+		_, lookupErr := service.actors(ctx, record.TargetID)
+		if lookupErr == nil {
+			continue
+		}
+		// Only a definitive lookup answer means the row cannot be checked;
+		// a transient failure must not drop a fresh follow.
+		if domain.IsKind(lookupErr, domain.KindNotFound) || domain.IsKind(lookupErr, domain.KindInvalid) {
+			legacy = append(legacy, record.ID)
 		}
 	}
-	return errors.Join(checkErrors...)
+	removed := 0
+	err = ent.WithTx(ctx, service.database, func(tx *ent.Tx) error {
+		if len(legacy) > 0 {
+			deleted, err := tx.Subscription.Delete().
+				Where(subscription.KindEQ(subscription.KindActor), subscription.IDIn(legacy...)).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			removed += deleted
+		}
+		owners, err := tx.Subscription.Query().Where(subscription.KindEQ(subscription.KindActor)).IDs(ctx)
+		if err != nil {
+			return err
+		}
+		orphan := subscription.OriginIDIsNil()
+		if len(owners) > 0 {
+			orphan = subscription.Or(orphan, subscription.OriginIDNotIn(owners...))
+		}
+		works, err := tx.Subscription.Delete().Where(subscription.KindEQ(subscription.KindMovie), orphan).Exec(ctx)
+		removed += works
+		return err
+	})
+	if err == nil && removed > 0 {
+		service.tasks.NotifyMonitorChanged()
+	}
+	return err
 }
 
 func (service *Service) dueSubscriptions(ctx context.Context, kind subscription.Kind, status subscription.Status, cutoff time.Time, after *ent.Subscription, limit int) ([]*ent.Subscription, error) {
@@ -113,61 +132,34 @@ func (service *Service) dueSubscriptions(ctx context.Context, kind subscription.
 	return records, nil
 }
 
-func (service *Service) checkMovie(ctx context.Context, record *ent.Subscription, picker *magnet.Picker, checkTime string) error {
-	now := time.Now()
-	magnets, err := service.catalogueMagnets(ctx, record)
-	if err != nil {
-		return service.deferCheck(ctx, record, now, domain.E(domain.KindUpstream, "查询磁力失败："+domain.PublicMessage(err), err))
-	}
-	best, found := picker.Pick(magnets)
-	if !found {
-		next, stale := nextMovieCheck(now, record.ReleaseDate, record.CreatedAt, checkTime)
-		update := record.Update().SetLastCheckedAt(now).AddChecks(1).ClearError()
-		if stale {
-			update.SetStatus(subscription.StatusStale).ClearNextCheckAt()
-		} else {
-			update.SetNextCheckAt(next)
-		}
-		if err := update.Exec(ctx); err != nil && !ent.IsNotFound(err) {
-			return fmt.Errorf("schedule subscription %d: %w", record.ID, err)
-		}
-		service.tasks.NotifyMonitorChanged()
-		return nil
-	}
-	if !record.AutoDownload {
-		// Remember the pick for the user and look again tomorrow.
-		if err := record.Update().SetHash(best.Hash).SetLastCheckedAt(now).SetNextCheckAt(nextDaily(now, checkTime)).
-			AddChecks(1).ClearError().Exec(ctx); err != nil && !ent.IsNotFound(err) {
-			return fmt.Errorf("update subscription %d: %w", record.ID, err)
-		}
-		service.tasks.NotifyMonitorChanged()
-		return nil
-	}
-	submission, err := service.offline.AddByCode(ctx, record.TargetID, record.Code, best.Hash)
-	if err != nil {
-		return service.deferCheck(ctx, record, now, domain.E(domain.KindUpstream, "加入 115 失败："+domain.PublicMessage(err), err))
-	}
-	if err := record.Update().SetStatus(subscription.StatusAdded).SetHash(best.Hash).SetTaskID(submission.TaskID).
-		SetLastCheckedAt(now).AddChecks(1).ClearNextCheckAt().ClearError().Exec(ctx); err != nil && !ent.IsNotFound(err) {
-		return fmt.Errorf("complete subscription %d: %w", record.ID, err)
-	}
-	slog.InfoContext(ctx, "subscribed movie submitted to 115", "code", record.Code, "hash", best.Hash, "pan_task_id", submission.TaskID)
-	service.tasks.NotifyMonitorChanged()
-	return nil
-}
-
 func (service *Service) checkActor(ctx context.Context, record *ent.Subscription, checkTime string) error {
 	now := time.Now()
-	movies, err := service.browseActor(ctx, record.TargetID)
+	cursor := decodeCursor(record.Cursor)
+	fanzaID, javdbID, err := service.resolveActorSources(ctx, record, !cursor.Initialized)
+	if err != nil {
+		return service.deferCheck(ctx, record, now, err)
+	}
+	if fanzaID != record.FanzaID || javdbID != record.JavdbID {
+		if err := record.Update().SetFanzaID(fanzaID).SetJavdbID(javdbID).Exec(ctx); err != nil && !ent.IsNotFound(err) {
+			return service.deferCheck(ctx, record, now, fmt.Errorf("update actor subscription %d sources: %w", record.ID, err))
+		}
+	}
+	movies, err := service.actorWorks(ctx, fanzaID, javdbID)
 	if err != nil {
 		return service.deferCheck(ctx, record, now, domain.E(domain.KindUpstream, "查询演员新作失败："+domain.PublicMessage(err), err))
 	}
 	today := now.Format(dateLayout)
-	cursor := decodeCursor(record.Cursor)
 	if !cursor.Initialized {
-		// No baseline yet: record the page without treating the back
-		// catalogue as new releases.
+		// First check: take the page as the baseline and track works released
+		// since the follow right away, without replaying the back catalogue.
+		// The follow date matters when this first check is delayed.
+		since := record.CreatedAt.Format(dateLayout)
 		cursor = snapshotCursor(movies, today)
+		for _, movie := range movies {
+			if movie.ReleaseDate == "" || movie.ReleaseDate >= since {
+				service.spawnMovie(ctx, record, movie)
+			}
+		}
 	} else {
 		for _, movie := range cursor.newWorks(movies) {
 			service.spawnMovie(ctx, record, movie)
@@ -180,6 +172,44 @@ func (service *Service) checkActor(ctx context.Context, record *ent.Subscription
 	}
 	service.tasks.NotifyMonitorChanged()
 	return nil
+}
+
+// resolveActorSources resolves the ids an actor's works are listed by. The
+// library actor supplies the source ids and name spellings known locally;
+// FANZA is asked by name only on the first check, so a subscription that
+// started on JavDB never switches sources and mixes their id namespaces.
+func (service *Service) resolveActorSources(ctx context.Context, record *ent.Subscription, first bool) (fanzaID, javdbID string, err error) {
+	fanzaID, javdbID = record.FanzaID, record.JavdbID
+	if fanzaID != "" || (!first && javdbID != "") {
+		return fanzaID, javdbID, nil
+	}
+	identity, lookupErr := service.actors(ctx, record.TargetID)
+	if lookupErr != nil {
+		if javdbID == "" {
+			return "", "", lookupErr
+		}
+		// The stored JavDB id still works when the library actor is gone.
+		slog.WarnContext(ctx, "library actor lookup failed; checking on JavDB", "subscription", record.ID, "error", lookupErr)
+		return "", javdbID, nil
+	}
+	if javdbID == "" {
+		javdbID = identity.JavdbID
+	}
+	if identity.FanzaID != "" {
+		return identity.FanzaID, javdbID, nil
+	}
+	resolved, resolveErr := service.fanza.ResolveActress(ctx, identity.Names)
+	if resolveErr != nil {
+		if javdbID == "" {
+			return "", "", domain.E(domain.KindUpstream, "查询演员新作失败："+domain.PublicMessage(resolveErr), resolveErr)
+		}
+		slog.WarnContext(ctx, "FANZA lookup failed; checking on JavDB", "actor", identity.Name, "error", resolveErr)
+		return "", javdbID, nil
+	}
+	if resolved == "" && javdbID == "" {
+		return "", "", domain.E(domain.KindInvalid, "FANZA 和 JavDB 都找不到这位演员，无法追踪新作", nil)
+	}
+	return resolved, javdbID, nil
 }
 
 // deferCheck records a transient failure and retries within the hour rather

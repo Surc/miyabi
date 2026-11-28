@@ -157,7 +157,7 @@ func loadBrowseRecord[T any](ctx context.Context, s *BrowseExtension, namespace,
 	if peer := javlibrary.BrowserPeer(ctx); peer != "" {
 		callKey += "@" + peer
 	}
-	data, err := s.loads.get(ctx, callKey, func(ctx context.Context) (json.RawMessage, error) {
+	data, err := s.loads.getDefault(ctx, callKey, func(ctx context.Context) (json.RawMessage, error) {
 		ctx = context.WithValue(ctx, browseGenerationKey{}, generation)
 		value, complete, err := load(ctx)
 		if err != nil {

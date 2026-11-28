@@ -10,27 +10,19 @@ import (
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/domain/download"
+	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/javdb"
 )
 
-// Add submits an offline download to the first mounted 115 account. It is the
-// default entry for automation without an explicit account; the API passes an
-// account explicitly through AddForAccount.
+// Add submits a download to the first mounted 115 account for legacy clients.
 func (service *Service) Add(ctx context.Context, movieID, hash string) (domain.OfflineSubmission, error) {
-	return service.AddByCode(ctx, movieID, "", hash)
-}
-
-// AddByCode submits a magnet for a movie whose catalogue code is already known,
-// so validating the magnet and recording the movie never re-fetches JavDB
-// detail. An empty code keeps the movie-ID lookup path.
-func (service *Service) AddByCode(ctx context.Context, movieID, code, hash string) (domain.OfflineSubmission, error) {
 	accountID, err := service.defaultAccount(ctx)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
-	return service.addForAccount(ctx, accountID, movieID, code, hash)
+	return service.AddForAccount(ctx, accountID, movieID, hash)
 }
 
 func (service *Service) defaultAccount(ctx context.Context) (string, error) {
@@ -38,26 +30,24 @@ func (service *Service) defaultAccount(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(sources) == 0 {
-		return "", domain.E(domain.KindInvalid, "没有已挂载的 115 账号", nil)
+	for _, source := range sources {
+		if source.Provider == "" || source.Provider == drive.Provider115 {
+			return source.AccountID, nil
+		}
 	}
-	return sources[0].AccountID, nil
+	return "", domain.E(domain.KindInvalid, "没有已挂载的 115 账号", nil)
 }
 
 // AddForAccount validates and records a new offline download for the given 115
 // account's mounted directory.
 func (service *Service) AddForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
-	return service.addForAccount(ctx, accountID, movieID, "", hash)
+	return service.addForAccount(ctx, accountID, movieID, hash)
 }
 
 // resolveMagnet confirms the hash belongs to the movie and returns its code.
-// A known code skips the movie-ID lookup entirely.
-func (service *Service) resolveMagnet(ctx context.Context, movieID, codeHint, hash string) (string, string, error) {
+func (service *Service) resolveMagnet(ctx context.Context, movieID, hash string) (string, string, error) {
 	code := codeid.Normalize(movieID)
-	if codeHint != "" {
-		code = codeid.Normalize(codeHint)
-	}
-	if codeHint == "" && !codeid.Valid(code) && javdb.ValidMovieID(movieID) {
+	if !codeid.Valid(code) && javdb.ValidMovieID(movieID) {
 		has, err := service.catalogue.HasMagnet(ctx, movieID, hash)
 		if err != nil {
 			return "", "", err
@@ -94,9 +84,9 @@ func (service *Service) warmMetadata(code string) {
 	}()
 }
 
-func (service *Service) addForAccount(ctx context.Context, accountID, movieID, codeHint, hash string) (domain.OfflineSubmission, error) {
+func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
 	hash = strings.ToLower(hash)
-	code, javdbID, err := service.resolveMagnet(ctx, movieID, codeHint, hash)
+	code, javdbID, err := service.resolveMagnet(ctx, movieID, hash)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
@@ -148,14 +138,17 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	}
 
 	if accountID == "" {
-		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请选择 115 账号", nil)
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请选择网盘账号", nil)
 	}
 	source, ok, err := service.drive.Mount(ctx, accountID)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
 	if !ok {
-		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "所选 115 账号未挂载媒体目录", nil)
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "所选网盘账号未挂载媒体目录", nil)
+	}
+	if ed2kURI != "" && source.Provider != "" && source.Provider != drive.Provider115 {
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "ED2K 离线下载需要 115 账号", nil)
 	}
 	sess, err := service.drive.OpenSource(ctx, source)
 	if err != nil {
@@ -227,7 +220,7 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	}); err != nil {
 		return domain.OfflineSubmission{}, fmt.Errorf("record 115 offline download: %w", err)
 	}
-	remote, err := service.submit(submitContext, sess, hash, ed2kURI)
+	remote, err := service.submit(submitContext, sess, hash, ed2kURI, nil)
 	if err != nil {
 		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, fmt.Errorf("submit 115 offline download: %w", err))
 	}
@@ -239,6 +232,7 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	// attempts do not trigger a wasted metadata scrape.
 	service.warmMetadata(code)
 	service.tasks.NotifyOfflineChanged()
+	service.wakeSync()
 	created, err = service.database.OfflineDownload.Get(submitContext, created.ID)
 	if err != nil {
 		return domain.OfflineSubmission{}, err

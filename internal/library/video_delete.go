@@ -13,6 +13,7 @@ import (
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
@@ -31,7 +32,7 @@ func (s *Service) DeleteMovieVideo(ctx context.Context, movieID, videoID int) (V
 	}
 	defer s.scanLock.Unlock()
 	mounts := s.mountList(ctx)
-	scope := cloudFileScope(mounts)
+	scope := cloudFileScopeProvider(mounts, drive.Provider115)
 	if scope == nil {
 		return VideoDeletion{}, domain.E(domain.KindNotFound, "视频不在当前 115 媒体库中", nil)
 	}
@@ -51,7 +52,8 @@ func (s *Service) DeleteMovieVideo(ctx context.Context, movieID, videoID int) (V
 		}
 		video := record.Edges.Files[index]
 		mount := slices.IndexFunc(mounts, func(source domain.LibrarySource) bool {
-			return video.AccountID == source.AccountID && video.RootID == source.Directory.ID
+			return (source.Provider == "" || source.Provider == drive.Provider115) &&
+				video.AccountID == source.AccountID && video.RootID == source.Directory.ID
 		})
 		if mount < 0 {
 			return domain.E(domain.KindNotFound, "视频不在当前 115 媒体库中", nil)

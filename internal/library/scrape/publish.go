@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
-	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
@@ -31,7 +31,7 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 		return fmt.Errorf("read cached fanart: %w", err)
 	}
 	// Verify current video locations before exporting local files.
-	directories, err := service.Directories(ctx, sess, input.MetadataPayload)
+	directories, err := service.movieDirectories(ctx, sess, input.MetadataPayload, true)
 	if err != nil {
 		return err
 	}
@@ -43,9 +43,6 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	}
 	var videos []pan.File
 	for i, directory := range directories {
-		if err := service.verifyVideoPositions(ctx, sess, directory); err != nil {
-			return err
-		}
 		for _, entry := range directory.Files {
 			if directory.VideoIDs[entry.ID] {
 				videos = append(videos, entry)
@@ -70,7 +67,6 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	if err != nil {
 		return err
 	}
-	artwork = *input.Artwork
 
 	if err := service.exportMgr.WithConfig(func(cfg export.Config) error {
 		return sess.WithSource(ctx, func() error {
@@ -112,90 +108,7 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 				service.dirMu.Unlock()
 				return &domain.RetryError{Cause: domain.E(domain.KindConflict, "媒体文件索引已更新，等待重新导出", nil)}
 			}
-			oldDir, oldCode, err := service.previousExport(ctx, cfg.EmbyDir, record, input.Code)
-			if err != nil {
-				return err
-			}
-			var publication *export.Publication
-			if directory := service.exportMgr.PublicationDirectory(); directory != "" {
-				tracks, err := service.db.Subtitle.Query().Where(subtitle.MovieIDEQ(input.MovieID)).All(ctx)
-				if err != nil {
-					return err
-				}
-				var managedSubtitles []string
-				for _, track := range tracks {
-					if relative, err := filepath.Rel(cfg.EmbyDir, track.StoragePath); err == nil && filepath.IsLocal(relative) {
-						managedSubtitles = append(managedSubtitles, track.StoragePath)
-					}
-				}
-				publication, err = export.PreparePublication(directory, cfg, job.ID, input.MovieID,
-					input.Code, oldCode, input.Document, videos, poster, fanart, managedSubtitles...)
-				if err != nil {
-					return err
-				}
-				input.PublicationID, input.PublicationDigest = publication.ID, publication.Digest
-				if err := publication.Install(); err != nil {
-					return service.finishPublication(ctx, publication, err)
-				}
-			} else {
-				// Compatibility for isolated callers without an application manager.
-				// Production always enables publication recovery during app assembly.
-				if _, err := export.WriteMedia(cfg, input.Code, input.Document, videos, poster, fanart); err != nil {
-					return err
-				}
-				if _, err := service.removePreviousExport(ctx, cfg.EmbyDir, record, input.Code); err != nil {
-					return err
-				}
-			}
-			input.Completed = true
-			encoded, err := tasks.EncodePayload(input)
-			if err != nil {
-				return service.finishPublication(ctx, publication, err)
-			}
-			commitErr := ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
-				// Publish candidates and all relational indexes for both engines only
-				// after artwork/export succeed, in the final database transaction.
-				if err := SaveMovieMetadata(ctx, tx, input.MovieID, input.Document); err != nil {
-					return err
-				}
-				update := tx.Movie.UpdateOneID(input.MovieID).SetCode(input.Code).SetMetadata(&input.Document).
-					SetCover(artwork.Thumbnail).SetPoster(artwork.Poster).SetFanarts([]string{artwork.Fanart}).
-					SetScrapeStatus(movie.ScrapeStatusDone).SetMetadataSnapshot(snapshot)
-				if id := input.Document.JavDBID(); id != "" {
-					update.SetJavdbID(id)
-				}
-				if err := update.Exec(ctx); err != nil {
-					return err
-				}
-				if err := tx.Task.UpdateOneID(job.ID).SetPayload(encoded).Exec(ctx); err != nil {
-					return err
-				}
-				if publication != nil {
-					for previous, next := range publication.SubtitleMoves {
-						if err := tx.Subtitle.Update().Where(subtitle.MovieIDEQ(input.MovieID), subtitle.StoragePathEQ(previous)).SetStoragePath(next).SetName(filepath.Base(next)).Exec(ctx); err != nil {
-							return err
-						}
-					}
-					if len(publication.SubtitleDeletes) > 0 {
-						if _, err := tx.Subtitle.Delete().Where(subtitle.MovieIDEQ(input.MovieID), subtitle.StoragePathIn(publication.SubtitleDeletes...)).Exec(ctx); err != nil {
-							return err
-						}
-					}
-				}
-				if err := service.queueSubtitlesTx(ctx, tx, input.MetadataPayload, videos, cfg); err != nil {
-					return err
-				}
-				if service.mediaNotifier != nil && cfg.EmbyDir != "" {
-					if oldDir != "" {
-						if err := service.mediaNotifier.NotifyUpdatedTx(ctx, tx, oldDir); err != nil {
-							return err
-						}
-					}
-					return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, export.EmbyMovieDir(cfg.EmbyDir, input.Code))
-				}
-				return nil
-			})
-			return service.finishPublication(ctx, publication, commitErr)
+			return service.publishExport(ctx, cfg, job.ID, input, record, snapshot, videos, poster, fanart)
 		})
 	}); err != nil {
 		return fmt.Errorf("publish movie: %w", err)
@@ -208,53 +121,192 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	return nil
 }
 
-// Each complete version has its own subtitle target. Whole-movie subtitles
-// never attach to fragments, including an isolated single remaining disc.
-func (service *Service) subtitleTask(input MetadataPayload, videos []pan.File) *SubtitleTask {
-	if service.subtitles == nil {
-		return nil
-	}
-	return service.subtitleTaskWithConfig(input, videos, service.exportConfig())
-}
-
-func (service *Service) subtitleTaskWithConfig(input MetadataPayload, videos []pan.File, cfg export.Config) *SubtitleTask {
-	plan, err := export.PlanVideos(input.Code, videos)
+// publishLocal completes a movie found in a local source. Its files are read
+// from disk, so there are no remote positions to verify. The Emby export points
+// at this server, which streams local file IDs from disk (see /api/strm/play).
+func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input Payload) error {
+	artwork := *input.Artwork
+	poster, err := service.images.ReadURL(artwork.Poster)
 	if err != nil {
-		return nil // Publication already rejects invalid plans before writing.
+		return fmt.Errorf("read cached poster: %w", err)
 	}
-	task := &SubtitleTask{MovieID: input.MovieID}
-	for _, video := range plan {
-		if video.Part != 0 {
-			continue
-		}
-		target := subtitlemeta.Target{
-			Dir:           filepath.Join(export.EmbyMovieDir(cfg.EmbyDir, input.Code), video.Dir),
-			Stem:          video.Stem,
-			Code:          input.Code,
-			FileID:        video.File.ID,
-			Uncensored:    subtitlemeta.IsUncensored(video.File.Name),
-			HardSubtitled: subtitlemeta.HasHardSubtitle(video.File.Name),
-		}
-		if len(plan) > 1 {
-			target.Version = subtitlemeta.DetectVersion(video.File.Name)
-		}
-		task.Targets = append(task.Targets, target)
+	fanart, err := service.images.ReadURL(artwork.Fanart)
+	if err != nil {
+		return fmt.Errorf("read cached fanart: %w", err)
 	}
-	if len(task.Targets) == 0 {
-		return nil
-	}
-	return task
-}
-
-func (service *Service) verifyVideoPositions(ctx context.Context, sess drive.Session, directory MovieDirectory) error {
-	for videoID := range directory.VideoIDs {
-		info, err := sess.Info(ctx, videoID)
+	if err := service.exportMgr.WithConfig(func(cfg export.Config) error {
+		record, err := service.db.Movie.Query().Where(movie.IDEQ(input.MovieID)).
+			Select(movie.FieldID, movie.FieldManualCode, movie.FieldMetadataSnapshot).Only(ctx)
 		if err != nil {
-			return fmt.Errorf("确认视频文件位置: %w", err)
+			return err
 		}
-		if info.ParentID != directory.ID || !drive.WithinSource(info, sess.Source()) {
-			return domain.E(domain.KindConflict, "视频已移动，请重新扫描", nil)
+		if record.ManualCode != input.ManualCode {
+			return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
 		}
+		files, err := service.db.File.Query().Where(movieFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
+		if err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			return domain.E(domain.KindConflict, "媒体文件索引已变化，请重新扫描", nil)
+		}
+		// The 115 export owns the Emby directory of a movie that also has 115
+		// files; writing local .strm files there would remove its .strm files.
+		shared, err := service.db.File.Query().
+			Where(file.MovieIDEQ(input.MovieID), file.AccountIDNEQ(domain.LocalAccountID)).Exist(ctx)
+		if err != nil {
+			return err
+		}
+		exported := !shared && cfg.Validate() == nil
+		videos := make([]pan.File, 0, len(files))
+		for _, entry := range files {
+			// Files inside the export directory are already Emby's; exporting
+			// them would overwrite a .strm with a link to itself.
+			if exported && withinDir(cfg.EmbyDir, entry.Path) {
+				exported = false
+			}
+			videos = append(videos, pan.File{ID: entry.FileID, Name: entry.Name, Size: entry.Size})
+		}
+		// Without an export, keep the snapshot describing the existing one so its
+		// owner can still find and replace it.
+		if !exported {
+			return ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
+				if err := SaveMovieMetadata(ctx, tx, input.MovieID, input.Document); err != nil {
+					return err
+				}
+				return service.commitPublished(ctx, tx, cfg, job.ID, input, nil, "", nil, nil)
+			})
+		}
+		snapshot := &domain.MetadataSnapshot{
+			Code:          input.Code,
+			AccountID:     input.Source.AccountID,
+			DirectoryID:   input.Source.Directory.ID,
+			PosterVersion: input.PosterVersion,
+			Videos:        VideoFingerprint(videos),
+		}
+		return service.publishExport(ctx, cfg, job.ID, input, record, snapshot, videos, poster, fanart)
+	}); err != nil {
+		return fmt.Errorf("publish local movie: %w", err)
+	}
+
+	if service.notifier != nil {
+		service.notifier.NotifyLibraryChanged()
 	}
 	return nil
+}
+
+// withinDir reports whether path lies in dir. Local file paths come from
+// symlink-resolved scan roots, so dir is resolved the same way.
+func withinDir(dir, path string) bool {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// publishExport shares one publication receipt across local and cloud exports.
+func (service *Service) publishExport(ctx context.Context, cfg export.Config, jobID int, input Payload,
+	record *ent.Movie, snapshot *domain.MetadataSnapshot, videos []pan.File, poster, fanart []byte) error {
+	oldDir, oldCode, err := service.previousExport(ctx, cfg.EmbyDir, record, input.Code)
+	if err != nil {
+		return err
+	}
+	var publication *export.Publication
+	commitErr := ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
+		// Resolve the canonical NFO against the actor IDs this transaction commits.
+		if err := SaveMovieMetadata(ctx, tx, input.MovieID, input.Document); err != nil {
+			return err
+		}
+		doc, err := canonicalExportDocument(ctx, tx.Client(), input.MovieID, input.Document)
+		if err != nil {
+			return err
+		}
+		if directory := service.exportMgr.PublicationDirectory(); directory != "" {
+			tracks, err := tx.Subtitle.Query().Where(subtitle.MovieIDEQ(input.MovieID)).All(ctx)
+			if err != nil {
+				return err
+			}
+			var managedSubtitles []string
+			for _, track := range tracks {
+				if relative, err := filepath.Rel(cfg.EmbyDir, track.StoragePath); err == nil && filepath.IsLocal(relative) {
+					managedSubtitles = append(managedSubtitles, track.StoragePath)
+				}
+			}
+			publication, err = export.PreparePublication(directory, cfg, jobID, input.MovieID,
+				input.Code, oldCode, doc, videos, poster, fanart, managedSubtitles...)
+			if err != nil {
+				return err
+			}
+			input.PublicationID, input.PublicationDigest = publication.ID, publication.Digest
+			if err := publication.Install(); err != nil {
+				return err
+			}
+		} else {
+			if _, err := export.WriteMedia(cfg, input.Code, doc, videos, poster, fanart); err != nil {
+				return err
+			}
+			if oldDir != "" {
+				if err := export.RemoveMedia(oldDir, oldCode); err != nil {
+					return err
+				}
+			}
+		}
+		return service.commitPublished(ctx, tx, cfg, jobID, input, snapshot, oldDir, videos, publication)
+	})
+	return service.finishPublication(ctx, publication, commitErr)
+}
+
+// commitPublished persists the metadata, task receipt and follow-ups together.
+func (service *Service) commitPublished(ctx context.Context, tx *ent.Tx, cfg export.Config, jobID int, input Payload,
+	snapshot *domain.MetadataSnapshot, oldDir string, videos []pan.File, publication *export.Publication) error {
+	input.Completed = true
+	encoded, err := tasks.EncodePayload(input)
+	if err != nil {
+		return err
+	}
+	artwork := *input.Artwork
+	update := tx.Movie.UpdateOneID(input.MovieID).SetCode(input.Code).SetMetadata(&input.Document).
+		SetCover(artwork.Thumbnail).SetPoster(artwork.Poster).SetFanarts([]string{artwork.Fanart}).
+		SetScrapeStatus(movie.ScrapeStatusDone)
+	if snapshot != nil {
+		update.SetMetadataSnapshot(snapshot)
+	}
+	if id := input.Document.JavDBID(); id != "" {
+		update.SetJavdbID(id)
+	}
+	if err := update.Exec(ctx); err != nil {
+		return err
+	}
+	if err := tx.Task.UpdateOneID(jobID).SetPayload(encoded).Exec(ctx); err != nil {
+		return err
+	}
+	if publication != nil {
+		for previous, next := range publication.SubtitleMoves {
+			if err := tx.Subtitle.Update().Where(subtitle.MovieIDEQ(input.MovieID), subtitle.StoragePathEQ(previous)).
+				SetStoragePath(next).SetName(filepath.Base(next)).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		if len(publication.SubtitleDeletes) > 0 {
+			if _, err := tx.Subtitle.Delete().Where(subtitle.MovieIDEQ(input.MovieID), subtitle.StoragePathIn(publication.SubtitleDeletes...)).Exec(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	if len(videos) == 0 {
+		return nil
+	}
+	if err := service.queueSubtitlesTx(ctx, tx, input.MetadataPayload, videos, cfg); err != nil {
+		return err
+	}
+	if service.mediaNotifier == nil || cfg.EmbyDir == "" {
+		return nil
+	}
+	if oldDir != "" {
+		if err := service.mediaNotifier.NotifyUpdatedTx(ctx, tx, oldDir); err != nil {
+			return err
+		}
+	}
+	return service.mediaNotifier.NotifyUpdatedTx(ctx, tx, export.EmbyMovieDir(cfg.EmbyDir, input.Code))
 }

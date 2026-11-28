@@ -5,8 +5,8 @@ import type { MoviesFilter } from './types'
 export type MoviesSearch = {
   q?: string
   sort?: 'recent' | 'rating' | 'release'
-  source?: '115' | 'local'
-  tags?: string
+  source?: '115' | 'guangya' | 'local'
+  status?: 'done' | 'pending' | 'failed'
   actors?: string
   makers?: string
   series?: string
@@ -35,17 +35,21 @@ function joinList(value?: string[]): string | undefined {
 export function validateMoviesSearch(search: Record<string, unknown>): MoviesSearch {
   const sort = search.sort
   const source = search.source
+  const status = search.status
   if (sort !== undefined && sort !== 'recent' && sort !== 'rating' && sort !== 'release') {
     throw new Error('排序无效')
   }
-  if (source !== undefined && source !== '115' && source !== 'local') {
+  if (source !== undefined && source !== '115' && source !== 'guangya' && source !== 'local') {
     throw new Error('来源无效')
+  }
+  if (status !== undefined && status !== 'done' && status !== 'pending' && status !== 'failed') {
+    throw new Error('刮削状态无效')
   }
   return {
     q: parseText(search.q),
     sort: sort === 'rating' || sort === 'release' ? sort : undefined,
-    source: source === '115' || source === 'local' ? source : undefined,
-    tags: parseText(search.tags),
+    source: source === '115' || source === 'guangya' || source === 'local' ? source : undefined,
+    status: status === 'done' || status === 'pending' || status === 'failed' ? status : undefined,
     actors: parseText(search.actors),
     makers: parseText(search.makers),
     series: parseText(search.series),
@@ -58,7 +62,7 @@ export function moviesFilterFromSearch(search: MoviesSearch): MoviesFilter {
     q: search.q,
     sort: search.sort,
     source: search.source,
-    tagNames: splitList(search.tags),
+    status: search.status,
     actorNames: splitList(search.actors),
     makerNames: splitList(search.makers),
     seriesNames: splitList(search.series)
@@ -70,7 +74,7 @@ export function moviesSearchFromFilter(filter: MoviesFilter): MoviesSearch {
     q: filter.q,
     sort: filter.sort,
     source: filter.source,
-    tags: joinList(filter.tagNames),
+    status: filter.status,
     actors: joinList(filter.actorNames),
     makers: joinList(filter.makerNames),
     series: joinList(filter.seriesNames)

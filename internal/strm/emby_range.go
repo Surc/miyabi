@@ -11,9 +11,19 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/drive"
 )
 
-const embyFailureBackoff = 5 * time.Second
+const (
+	embyFailureBackoff   = 5 * time.Second
+	embyPlaybackGrantTTL = time.Minute
+	embyPlaybackLimit    = 256
+)
+
+type embySignedLink struct {
+	address string
+	expires time.Time
+}
 
 type embyGrant struct {
 	uri    [32]byte
@@ -31,7 +41,7 @@ type embyProxySource struct {
 	// Each reader streams its own bytes after releasing the gate.
 	gate       chan struct{}
 	grant      embyGrant
-	link       cachedURL
+	link       embySignedLink
 	retryUntil time.Time
 }
 
@@ -108,7 +118,7 @@ func (p *embyProxy) serveRange(w http.ResponseWriter, r *http.Request, read emby
 	// Native Emby may still be able to read a link rejected by the CDN.
 	// A late failure must not discard a newer link.
 	if s.link == link {
-		s.link = cachedURL{expires: p.now().Add(embyFailureBackoff)}
+		s.link = embySignedLink{expires: p.now().Add(embyFailureBackoff)}
 	}
 	p.nativeRange(w, r, read, s)
 }
@@ -134,7 +144,7 @@ func (p *embyProxy) nativeRange(w http.ResponseWriter, r *http.Request, read emb
 			if s.grant.uri == read.uri && s.grant.status == status && now.Before(s.grant.until) {
 				return
 			}
-			duration = streamCacheTTL
+			duration = embyPlaybackGrantTTL
 		case http.StatusTooManyRequests:
 			s.retryUntil = embyRetryUntil(header, now)
 			duration = s.retryUntil.Sub(now)
@@ -203,28 +213,28 @@ func (s *embyProxySource) throttled(w http.ResponseWriter, read embyStreamRead, 
 	return true
 }
 
-func (p *embyProxy) resolve(ctx context.Context, source, agent string) (cachedURL, time.Time) {
+func (p *embyProxy) resolve(ctx context.Context, source, agent string) (embySignedLink, time.Time) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return cachedURL{}, time.Time{}
+		return embySignedLink{}, time.Time{}
 	}
 	req.Header.Set("User-Agent", agent)
 	resp, err := p.resolver.Do(req)
 	if err != nil {
-		return cachedURL{}, time.Time{}
+		return embySignedLink{}, time.Time{}
 	}
 	defer resp.Body.Close()
 	now := p.now()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return cachedURL{}, embyRetryUntil(resp.Header, now)
+		return embySignedLink{}, embyRetryUntil(resp.Header, now)
 	}
 	raw := resp.Header.Get("Location")
 	target, err := url.Parse(raw)
-	expires := streamCacheExpiry(raw, now)
+	expires := drive.SignedMediaCacheExpiry(raw, now)
 	if resp.StatusCode != http.StatusFound || err != nil || !proxyHTTPURL(target) || raw == source || !now.Before(expires) {
-		return cachedURL{}, time.Time{}
+		return embySignedLink{}, time.Time{}
 	}
-	return cachedURL{address: raw, expires: expires}, time.Time{}
+	return embySignedLink{address: raw, expires: expires}, time.Time{}
 }
 
 // Only commit the player response once the CDN has returned a usable range.

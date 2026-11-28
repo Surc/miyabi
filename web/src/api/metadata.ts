@@ -14,6 +14,7 @@ export const sourceNames: Record<string, string> = {
   javdb: 'JavDB',
   javbus: 'JavBus',
   jav321: 'Jav321',
+  avmoo: 'AVMOO',
   tokyohot: 'Tokyo-Hot',
   heydouga: 'Hey動画',
   caribbeancom: 'Caribbeancom',
@@ -54,6 +55,7 @@ const actorSourcesKey = ['settings', 'actor-sources'] as const
 
 export const actorSourceNames: Record<string, string> = {
   'av-league': 'AV-LEAGUE',
+  'minnano-av': 'MINNANO-AV',
   gfriends: 'gfriends'
 }
 

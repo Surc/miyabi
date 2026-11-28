@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/domain"
+	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/javlibrary"
 )
 
@@ -33,6 +34,7 @@ type Dependencies struct {
 	STRM            STRMRelay
 	Tasks           TaskManager
 	Artwork         ArtworkReader
+	Images          *mediaimage.Cache
 	Maintenance     MaintenanceManager
 	Network         NetworkManager
 	Subtitles       SubtitleManager
@@ -77,8 +79,19 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	authAPI.GET("/config", accessConfigHandler(deps.Access))
 	authAPI.POST("/login", accessLoginHandler(deps.Access, loginLimiter))
 
+	// Local media for external players (no session cookie) and the built-in
+	// player; uses the same token/session policy as the STRM relay.
+	localHandler := localStreamHandler(deps.Play, deps.STRMToken, deps.Access)
 	// Exported .strm files keep this path; it must stay stable across releases.
-	strmHandler := strmStreamHandler(deps.STRM, deps.STRMToken, deps.Access)
+	// Local file IDs are served from disk, everything else is a 115 file.
+	relayHandler := strmStreamHandler(deps.STRM, deps.STRMToken, deps.Access)
+	strmHandler := func(c *gin.Context) {
+		if strings.HasPrefix(c.Param("fileID"), domain.LocalFileIDPrefix) {
+			localHandler(c)
+			return
+		}
+		relayHandler(c)
+	}
 	api.GET("/strm/play/:fileID", noStore(), strmHandler)
 	api.HEAD("/strm/play/:fileID", noStore(), strmHandler)
 	api.GET("/strm/play/:fileID/*filename", noStore(), strmHandler)
@@ -94,9 +107,6 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	// External players cannot send the session cookie; serve a subtitle as
 	// UTF-8 text using the same token policy as the STRM relay.
 	api.GET("/subtitle-file/:trackID", noStore(), subtitleFileHandler(deps.Subtitles, deps.STRMToken, deps.Access))
-	// Local media for external players (no session cookie) and the built-in
-	// player; uses the same token/session policy as the STRM relay.
-	localHandler := localStreamHandler(deps.Play, deps.STRMToken, deps.Access)
 	api.GET("/play-local/:fileID", noStore(), localHandler)
 	api.HEAD("/play-local/:fileID", noStore(), localHandler)
 
@@ -146,7 +156,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/library/browse", libraryBrowseHandler(deps.Library))
 	protected.GET("/library/filter-options", libraryFilterOptionsHandler(deps.Library))
 	protected.GET("/library/top-rated", libraryTopRatedHandler(deps.Library))
-	protected.GET("/library/movies/:id", libraryMovieHandler(deps.Library))
+	protected.GET("/library/movies/:id", libraryMovieHandler(deps.Library, deps.Catalogue))
 	protected.POST("/library/movies/:id/scrape", libraryMovieScrapeHandler(deps.Library))
 	protected.GET("/library/movies/:id/previews/:index", libraryPreviewHandler(deps.Library, deps.Metadata, deps.BrowseExtension))
 	registerLibrarySubtitles(protected, deps.Library)
@@ -159,7 +169,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	subtitlesAPI.DELETE("/:subtitleID", subtitleDeleteHandler(deps.Subtitles))
 	subtitlesAPI.GET("/:subtitleID/cues", subtitleCuesHandler(deps.Subtitles))
 	protected.POST("/library/scan", libraryScanHandler(deps.Library, deps.Emby))
-	protected.POST("/library/sync", librarySyncHandler(deps.Library))
+	protected.GET("/library/scrape-failed", libraryScrapeFailedCountHandler(deps.Library))
+	protected.POST("/library/scrape-failed", libraryScrapeFailedHandler(deps.Library))
 	protected.GET("/library/pending", libraryPendingHandler(deps.Library))
 	protected.POST("/library/rebuild", libraryRebuildHandler(deps.Library))
 	protected.GET("/library/artwork/:key", libraryArtworkHandler(deps.Artwork))
@@ -173,20 +184,17 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	}
 
 	playAPI := protected.Group("/play", noStore())
-	playAPI.GET("/files", playFilesHandler(deps.Play))
 	playAPI.GET("/start", playStartMovieHandler(deps.Play))
 	playAPI.GET("/qualities", playQualitiesHandler(deps.Play))
-	playAPI.GET("/:id", playStartHandler(deps.Play))
 	playAPI.DELETE("/:id", playReleaseHandler(deps.Play))
 	playAPI.GET("/:id/stream/:resource", playStreamHandler(deps.Play))
 	playAPI.HEAD("/:id/stream/:resource", playStreamHandler(deps.Play))
 	playAPI.POST("/progress", playProgressHandler(deps.Play))
 
 	// Builds the miyabi-mpv:// deep link used by the movie card context menu.
-	protected.GET("/mpv-link", noStore(), mpvLinkHandler(deps.Play, deps.Subtitles, deps.STRMToken))
+	protected.GET("/mpv-link", noStore(), mpvLinkHandler(deps.Play, deps.STRM, deps.Subtitles, deps.STRMToken))
 
 	protected.GET("/history", noStore(), historyHandler(deps.Play))
-	protected.POST("/history/remove", historyRemoveHandler(deps.Play))
 	protected.DELETE("/history", historyClearHandler(deps.Play))
 
 	protected.GET("/tasks", noStore(), tasksHandler(deps.Tasks))
@@ -203,8 +211,6 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	subscriptionsAPI.POST("", subscriptionCreateHandler(deps.Monitor))
 	subscriptionsAPI.PATCH("/:id", subscriptionUpdateHandler(deps.Monitor))
 	subscriptionsAPI.DELETE("/:id", subscriptionRemoveHandler(deps.Monitor))
-	subscriptionsAPI.POST("/:id/enqueue", subscriptionEnqueueSingleHandler(deps.Monitor))
-	subscriptionsAPI.POST("/enqueue", subscriptionEnqueueBatchHandler(deps.Monitor))
 	subscriptionsAPI.GET("/actors/feed", subscriptionActorFeedHandler(deps.Monitor))
 	subscriptionsAPI.GET("/actors/:id/feed", subscriptionActorFeedHandler(deps.Monitor))
 
@@ -219,11 +225,11 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/discover/movies/:id/magnets", discoverMagnetsHandler(deps.Catalogue))
 	protected.GET("/discover/movies/:id/ed2k", noStore(), discoverED2KHandler(deps.Catalogue))
 	protected.POST("/discover/movies/:id/offline", offlineAddHandler(deps.Offline))
+	fetcher := MediaFetcher(deps.Catalogue)
 	if deps.BrowseExtension != nil {
-		protected.GET("/image", imageHandler(deps.BrowseExtension))
-	} else {
-		protected.GET("/image", imageHandler(deps.Catalogue))
+		fetcher = deps.BrowseExtension
 	}
+	protected.GET("/image", imageHandler(fetcher, deps.Images))
 
 	panAPI := protected.Group("/pan", noStore())
 	panAPI.GET("/accounts", panAccountsHandler(deps.Drive))
@@ -234,6 +240,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.DELETE("/accounts/:accountID", panAccountDisconnectHandler(deps.Drive))
 	panAPI.POST("/login", panBeginLoginHandler(deps.Drive))
 	panAPI.GET("/login/:id", panLoginStatusHandler(deps.Drive))
+	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
+	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
 
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)

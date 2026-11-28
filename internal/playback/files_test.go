@@ -11,8 +11,19 @@ import (
 )
 
 type stubSourceSession struct {
-	download func(context.Context, string, string) (string, error)
-	play     func(context.Context, string, string) ([]pan.PlaySource, error)
+	download    func(context.Context, string, string) (string, error)
+	play        func(context.Context, string, string) ([]pan.PlaySource, error)
+	info        func(context.Context, string) (pan.FileInfo, error)
+	authVersion uint64
+}
+
+func (s stubSourceSession) AuthorizationVersion() uint64 { return s.authVersion }
+
+func (s stubSourceSession) Info(ctx context.Context, fileID string) (pan.FileInfo, error) {
+	if s.info != nil {
+		return s.info(ctx, fileID)
+	}
+	return pan.FileInfo{}, nil
 }
 
 func (s stubSourceSession) DownloadURL(ctx context.Context, pickCode, userAgent string) (string, error) {
@@ -23,14 +34,24 @@ func (s stubSourceSession) PlayURL(ctx context.Context, pickCode, userAgent stri
 	return s.play(ctx, pickCode, userAgent)
 }
 
-func TestMediaSpecsPrefersDirectDownload(t *testing.T) {
-	specs, err := mediaSpecs(context.Background(), stubSourceSession{
+func (s stubSourceSession) WithSource(_ context.Context, fn func() error) error { return fn() }
+
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+	d, err := drive.NewWithClient(context.Background(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(nil, d, time.Minute, nil)
+}
+
+func TestResolveSpecsPrefersDirectDownload(t *testing.T) {
+	specs, err := newTestService(t).resolveSpecs(context.Background(), stubSourceSession{
 		download: func(context.Context, string, string) (string, error) { return "https://cdn.example/video.mp4", nil },
 		play: func(context.Context, string, string) ([]pan.PlaySource, error) {
-			t.Fatal("playback URL must not be requested when a download URL exists")
-			return nil, nil
+			return nil, errors.New("playback URL must not be requested when a download URL exists")
 		},
-	}, "pick", "ua")
+	}, "acct", "file", "pick", "ua")
 	if err != nil || len(specs) != 1 {
 		t.Fatalf("specs=%+v err=%v", specs, err)
 	}
@@ -39,8 +60,8 @@ func TestMediaSpecsPrefersDirectDownload(t *testing.T) {
 	}
 }
 
-func TestMediaSpecsFallsBackToHLS(t *testing.T) {
-	specs, err := mediaSpecs(context.Background(), stubSourceSession{
+func TestResolveSpecsFallsBackToHLS(t *testing.T) {
+	specs, err := newTestService(t).resolveSpecs(context.Background(), stubSourceSession{
 		download: func(context.Context, string, string) (string, error) { return "", pan.ErrDownloadUnavailable },
 		play: func(context.Context, string, string) ([]pan.PlaySource, error) {
 			return []pan.PlaySource{
@@ -48,7 +69,7 @@ func TestMediaSpecsFallsBackToHLS(t *testing.T) {
 				{URL: "https://cdn.example/2160.m3u8", Height: 2160, Definition: 100},
 			}, nil
 		},
-	}, "pick", "ua")
+	}, "acct", "file", "pick", "ua")
 	if err != nil || len(specs) != 2 {
 		t.Fatalf("specs=%+v err=%v", specs, err)
 	}
@@ -60,50 +81,49 @@ func TestMediaSpecsFallsBackToHLS(t *testing.T) {
 	}
 }
 
-func TestMediaSpecsReportsDownloadErrors(t *testing.T) {
+func TestResolveSpecsReportsDownloadErrors(t *testing.T) {
 	cause := errors.New("network down")
-	if _, err := mediaSpecs(context.Background(), stubSourceSession{
+	if _, err := newTestService(t).resolveSpecs(context.Background(), stubSourceSession{
 		download: func(context.Context, string, string) (string, error) { return "", cause },
 		play: func(context.Context, string, string) ([]pan.PlaySource, error) {
 			return nil, nil
 		},
-	}, "pick", "ua"); !errors.Is(err, cause) {
+	}, "acct", "file", "pick", "ua"); !errors.Is(err, cause) {
 		t.Fatalf("error = %v, want wrapped download failure", err)
 	}
 }
 
-func TestMediaSpecsReportsTranscodeUnavailable(t *testing.T) {
-	_, err := mediaSpecs(context.Background(), stubSourceSession{
+func TestResolveSpecsReportsTranscodeUnavailable(t *testing.T) {
+	_, err := newTestService(t).resolveSpecs(context.Background(), stubSourceSession{
 		download: func(context.Context, string, string) (string, error) { return "", pan.ErrDownloadUnavailable },
 		play: func(context.Context, string, string) ([]pan.PlaySource, error) {
 			return nil, pan.ErrTranscodeUnavailable
 		},
-	}, "pick", "ua")
+	}, "acct", "file", "pick", "ua")
 	if !errors.Is(err, drive.ErrTranscodeUnavailable) {
 		t.Fatalf("error = %v, want transcode unavailable", err)
 	}
 }
 
 func TestResolveSpecsCachesDirectURL(t *testing.T) {
+	service := newTestService(t)
 	downloads := 0
 	sess := stubSourceSession{
 		download: func(context.Context, string, string) (string, error) {
 			downloads++
-			return "https://cdn.example/video.mp4", nil
+			return "https://cdn.example/video.mp4?t=4102444800", nil
 		},
 		play: func(context.Context, string, string) ([]pan.PlaySource, error) {
-			t.Fatal("playback URL must not be requested when a download URL exists")
-			return nil, nil
+			return nil, errors.New("playback URL must not be requested when a download URL exists")
 		},
 	}
-	service := New(nil, nil, time.Minute, nil)
 	for i := 0; i < 3; i++ {
-		specs, err := service.resolveSpecs(context.Background(), sess, "acct", "pick", "ua")
-		if err != nil || len(specs) != 1 || specs[0].address != "https://cdn.example/video.mp4" {
+		specs, err := service.resolveSpecs(context.Background(), sess, "acct", "file", "pick", "ua")
+		if err != nil || len(specs) != 1 || specs[0].address != "https://cdn.example/video.mp4?t=4102444800" || specs[0].mediaType != "video/mp4" {
 			t.Fatalf("iteration %d: specs=%+v err=%v", i, specs, err)
 		}
 	}
 	if downloads != 1 {
-		t.Fatalf("DownloadURL called %d times, want 1 (second and third served from cache)", downloads)
+		t.Fatalf("DownloadURL called %d times, want 1 (later calls served from cache)", downloads)
 	}
 }

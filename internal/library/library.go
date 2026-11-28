@@ -5,26 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
-	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/actor"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/predicate"
-	"github.com/ppxb/miyabi/internal/ent/subtitle"
-	"github.com/ppxb/miyabi/internal/ent/tag"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/ent/watchhistory"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/library/scan"
-	"github.com/ppxb/miyabi/internal/magnet"
+	"github.com/ppxb/miyabi/internal/movieflags"
 	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
@@ -43,7 +41,19 @@ type Tag struct {
 	NameZHT  string `json:"name_zht,omitempty"`
 }
 
-const finishedProgressRatio = 0.95
+const (
+	finishedProgressRatio = 0.95
+	// listingCountTTL bounds staleness for changes outside the task system;
+	// task activity (such as scan completion) invalidates entries sooner.
+	listingCountTTL        = 10 * time.Second
+	listingCountCacheLimit = 64
+)
+
+type listingCountEntry struct {
+	total   int
+	version uint64
+	expires time.Time
+}
 
 type Movie struct {
 	ID           int                `json:"id"`
@@ -85,16 +95,16 @@ type Page struct {
 
 // BrowseFilter controls a filtered, paginated library browse.
 type BrowseFilter struct {
-	Query       string
-	Sort        string // "recent" (default), "rating", "release"
-	Source      string // "" (all), "115", "local"
-	HighRated   bool
-	TagNames    []string
-	ActorNames  []string
-	MakerNames  []string
-	SeriesNames []string
-	Page        int
-	Limit       int
+	Query        string
+	Sort         string // "recent" (default), "rating", "release"
+	Source       string // "" (all), "115", "guangya", "local"
+	ScrapeStatus string // "" (all), "done", "pending", "failed"
+	HighRated    bool
+	ActorNames   []string
+	MakerNames   []string
+	SeriesNames  []string
+	Page         int
+	Limit        int
 }
 
 // FilterOption is one selectable value for a browse filter.
@@ -105,7 +115,6 @@ type FilterOption struct {
 
 // FilterOptions lists the values available for browsing filters.
 type FilterOptions struct {
-	Tags   []FilterOption `json:"tags"`
 	Actors []FilterOption `json:"actors"`
 	Makers []FilterOption `json:"makers"`
 	Series []FilterOption `json:"series"`
@@ -122,13 +131,9 @@ type Service struct {
 	mediaNotifier export.MediaNotifier
 	scanLock      syncx.ContextLock
 	sources       func(context.Context) ([]domain.LibrarySource, error)
-	localSources  func(context.Context) ([]LocalScanTarget, error)
-}
-
-// LocalScanTarget is an enabled local source directory and its metadata mode.
-type LocalScanTarget struct {
-	Path         string
-	MetadataOnly bool
+	localSources  func(context.Context) ([]domain.LocalScanTarget, error)
+	countMu       sync.Mutex
+	counts        map[string]listingCountEntry
 }
 
 type Options struct {
@@ -137,7 +142,7 @@ type Options struct {
 	// Sources supplies the enabled cloud sources to aggregate in the library.
 	Sources func(context.Context) ([]domain.LibrarySource, error)
 	// LocalSources supplies the enabled local source directories.
-	LocalSources func(context.Context) ([]LocalScanTarget, error)
+	LocalSources func(context.Context) ([]domain.LocalScanTarget, error)
 	// Pacing defaults to scan.DefaultPacing; tests can provide a no-op.
 	Pacing func(context.Context) error
 }
@@ -193,8 +198,8 @@ func (s *Service) StartRebuild(ctx context.Context) (domain.TaskInfo, error) {
 }
 
 // enqueueAllScans queues a full scan (or rebuild) for every enabled source:
-// configured local directories and each mounted 115 account, plus the current
-// primary mount. It reports the first queued task and whether anything was
+// configured local directories and enabled 115 sources. It reports the first
+// queued task and whether anything was
 // configured, so callers can fall back to the single primary mount only when no
 // sources exist. This keeps multi-account and local-only setups from needlessly
 // requiring one specific 115 account to be logged in.
@@ -225,7 +230,15 @@ func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.Tas
 	}
 
 	var cloud []domain.LibrarySource
-	if s.drive != nil {
+	if s.sources != nil {
+		list, err := s.sources(ctx)
+		if err != nil {
+			return first, queued, err
+		}
+		cloud = list
+	} else if s.drive != nil {
+		// Only tests construct the service without a source provider; production
+		// scans the enabled sources instead of every mounted account.
 		mounts, err := s.drive.Mounts(ctx)
 		if err != nil {
 			return first, queued, err
@@ -354,7 +367,7 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 		errs = append(errs, err)
 		for _, source := range list {
 			if _, err := s.EnqueueSyncMode(ctx, source, false); err != nil {
-				errs = append(errs, fmt.Errorf("queue 115 source %s: %w", source.AccountID, err))
+				errs = append(errs, fmt.Errorf("queue cloud source %s: %w", source.AccountID, err))
 				continue
 			}
 			started++
@@ -446,12 +459,17 @@ func fileScope(sources []domain.LibrarySource) predicate.File {
 	return file.Or(scopes...)
 }
 
-// cloudFileScope matches files that belong to one of the cloud sources, the
-// same account and root pair scope uses to filter the library.
-func cloudFileScope(sources []domain.LibrarySource) predicate.File {
+func cloudFileScopeProvider(sources []domain.LibrarySource, provider string) predicate.File {
 	preds := make([]predicate.File, 0, len(sources))
 	for _, source := range sources {
 		if source.AccountID == "" || source.AccountID == domain.LocalAccountID {
+			continue
+		}
+		sourceProvider := source.Provider
+		if sourceProvider == "" {
+			sourceProvider = "115"
+		}
+		if provider != "" && sourceProvider != provider {
 			continue
 		}
 		preds = append(preds, database.LibraryFiles(source))
@@ -462,16 +480,66 @@ func cloudFileScope(sources []domain.LibrarySource) predicate.File {
 	return file.Or(preds...)
 }
 
+// listingScopeKey identifies the sources a listing total was computed for.
+func listingScopeKey(sources []domain.LibrarySource) string {
+	parts := make([]string, len(sources))
+	for i, source := range sources {
+		parts[i] = source.AccountID + "\x00" + source.Directory.ID
+	}
+	return strings.Join(parts, "\x1e")
+}
+
+func browseCountKey(filter BrowseFilter, sources []domain.LibrarySource) string {
+	return fmt.Sprintf("browse\x1d%q\x1d%q\x1d%q\x1d%t\x1d%q\x1d%q\x1d%q\x1d%s",
+		filter.Query, filter.Source, filter.ScrapeStatus, filter.HighRated,
+		filter.ActorNames, filter.MakerNames, filter.SeriesNames,
+		listingScopeKey(sources))
+}
+
+// listingVersion changes whenever task activity publishes an update, including
+// scan completion, so cached totals do not outlive the work that changed them.
+func (s *Service) listingVersion() uint64 {
+	if s.tasks == nil {
+		return 0
+	}
+	return s.tasks.Version()
+}
+
+// cachedListingCount reuses a recently computed listing total. The short TTL
+// covers changes outside the task system while the task version invalidates
+// entries as soon as a scan or other task commits.
+func (s *Service) cachedListingCount(key string, count func() (int, error)) (int, error) {
+	version := s.listingVersion()
+	s.countMu.Lock()
+	if entry, ok := s.counts[key]; ok && entry.version == version && time.Now().Before(entry.expires) {
+		s.countMu.Unlock()
+		return entry.total, nil
+	}
+	s.countMu.Unlock()
+	total, err := count()
+	if err != nil {
+		return 0, err
+	}
+	s.countMu.Lock()
+	if s.counts == nil || len(s.counts) >= listingCountCacheLimit {
+		s.counts = make(map[string]listingCountEntry)
+	}
+	s.counts[key] = listingCountEntry{total: total, version: version, expires: time.Now().Add(listingCountTTL)}
+	s.countMu.Unlock()
+	return total, nil
+}
+
 func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
 	mounts := s.mountList(ctx)
 	sources := s.mergeSources(ctx, mounts)
 	result := Page{Movies: []Movie{}, Page: page, Source: firstSource(mounts)}
 	scope := fileScope(sources)
-	cloudScope := cloudFileScope(sources)
 	var err error
-	result.Total, err = s.database.File.Query().Where(scope).Aggregate(func(selector *sql.Selector) string {
-		return sql.As("COUNT(DISTINCT "+selector.C(file.FieldMovieID)+")", "total")
-	}).Int(ctx)
+	result.Total, err = s.cachedListingCount("movies\x1d"+listingScopeKey(sources), func() (int, error) {
+		return s.database.File.Query().Where(scope).Aggregate(func(selector *sql.Selector) string {
+			return sql.As("COUNT(DISTINCT "+selector.C(file.FieldMovieID)+")", "total")
+		}).Int(ctx)
+	})
 	if err != nil {
 		return result, fmt.Errorf("count library index: %w", err)
 	}
@@ -479,11 +547,6 @@ func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
 		return result, nil
 	}
 	order := []movie.OrderOption{ent.Desc(movie.FieldCreatedAt), ent.Desc(movie.FieldID)}
-	if cloudScope != nil {
-		// Newest-joined 115 titles first; local-only movies have no 115 join
-		// time and fall after them, ordered by their own creation time.
-		order = append([]movie.OrderOption{cloudAddedOrder(sources)}, order...)
-	}
 	records, err := s.database.Movie.Query().Where(movie.HasFilesWith(scope)).
 		Select(movie.FieldID, movie.FieldCode, movie.FieldTitle, movie.FieldJavdbID, movie.FieldCover, movie.FieldPoster,
 			movie.FieldFanarts, movie.FieldReleaseDate, movie.FieldDuration, movie.FieldRating,
@@ -495,10 +558,6 @@ func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
 		Offset((page - 1) * limit).Limit(limit).
 		WithActors(func(query *ent.ActorQuery) {
 			query.Select(actor.FieldID, actor.FieldProvider, actor.FieldSourceID, actor.FieldName).Order(ent.Asc(actor.FieldName), ent.Asc(actor.FieldID))
-		}).
-		WithTags(func(query *ent.TagQuery) {
-			query.Select(tag.FieldID, tag.FieldProvider, tag.FieldSourceID, tag.FieldName, tag.FieldNameZht).
-				Order(ent.Asc(tag.FieldName), ent.Asc(tag.FieldID))
 		}).All(ctx)
 	if err != nil {
 		return result, fmt.Errorf("list library movies: %w", err)
@@ -506,10 +565,7 @@ func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
 	for _, record := range records {
 		result.Movies = append(result.Movies, movieItem(record))
 	}
-	if err := s.markCloudSources(ctx, result.Movies, cloudScope); err != nil {
-		return result, err
-	}
-	if err := s.markSubtitleStatus(ctx, result.Movies); err != nil {
+	if err := s.markFileFlags(ctx, result.Movies, sources); err != nil {
 		return result, err
 	}
 	if err := s.markWatchState(ctx, result.Movies); err != nil {
@@ -556,7 +612,6 @@ func (s *Service) TopRated(ctx context.Context, limit int) ([]Movie, error) {
 	}
 	sources := s.cloudSources(ctx)
 	scope := fileScope(sources)
-	cloudScope := cloudFileScope(sources)
 	records, err := s.database.Movie.Query().
 		Where(movie.HasFilesWith(scope), movie.RatingNotNil(), movie.RatingGT(0)).
 		Select(browseScalarFields...).
@@ -564,9 +619,6 @@ func (s *Service) TopRated(ctx context.Context, limit int) ([]Movie, error) {
 		Limit(limit).
 		WithActors(func(query *ent.ActorQuery) {
 			query.Select(actor.FieldID, actor.FieldProvider, actor.FieldSourceID, actor.FieldName).Order(ent.Asc(actor.FieldName), ent.Asc(actor.FieldID))
-		}).
-		WithTags(func(query *ent.TagQuery) {
-			query.Select(tag.FieldID, tag.FieldProvider, tag.FieldSourceID, tag.FieldName).Order(ent.Asc(tag.FieldName), ent.Asc(tag.FieldID))
 		}).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list top rated movies: %w", err)
@@ -575,10 +627,7 @@ func (s *Service) TopRated(ctx context.Context, limit int) ([]Movie, error) {
 	for _, record := range records {
 		items = append(items, movieItem(record))
 	}
-	if err := s.markCloudSources(ctx, items, cloudScope); err != nil {
-		return nil, err
-	}
-	if err := s.markSubtitleStatus(ctx, items); err != nil {
+	if err := s.markFileFlags(ctx, items, sources); err != nil {
 		return nil, err
 	}
 	if err := s.markWatchState(ctx, items); err != nil {
@@ -587,83 +636,68 @@ func (s *Service) TopRated(ctx context.Context, limit int) ([]Movie, error) {
 	return items, nil
 }
 
-// markCloudSources flags movies that have at least one file in a 115 source.
-func (s *Service) markCloudSources(ctx context.Context, movies []Movie, cloudScope predicate.File) error {
-	if cloudScope == nil || len(movies) == 0 {
-		return nil
-	}
-	ids := make([]int, len(movies))
-	for i := range movies {
-		ids[i] = movies[i].ID
-	}
-	records, err := s.database.File.Query().
-		Where(file.MovieIDIn(ids...), cloudScope).
-		Select(file.FieldMovieID).All(ctx)
-	if err != nil {
-		return fmt.Errorf("detect library movie sources: %w", err)
-	}
-	inCloud := make(map[int]bool, len(records))
-	for _, record := range records {
-		if record.MovieID != nil {
-			inCloud[*record.MovieID] = true
+// sourceProviders maps a cloud account to the badge its files show, preferring
+// guangya when one account is mounted by both providers.
+func sourceProviders(sources []domain.LibrarySource) map[string]string {
+	result := make(map[string]string, len(sources))
+	for _, source := range sources {
+		if source.AccountID == "" || source.AccountID == domain.LocalAccountID {
+			continue
+		}
+		provider := source.Provider
+		if provider == "" {
+			provider = "115"
+		}
+		if result[source.AccountID] != "guangya" {
+			result[source.AccountID] = provider
 		}
 	}
-	for i := range movies {
-		if inCloud[movies[i].ID] {
-			movies[i].Source = "115"
-		}
-	}
-	return nil
+	return result
 }
 
-// markSubtitleStatus flags movies whose file or indexed subtitle names carry a
-// Chinese-subtitle marker, keeping list cards consistent with the detail view.
-func (s *Service) markSubtitleStatus(ctx context.Context, movies []Movie) error {
+// sourceBadgeMaps resolves the provider names and mounted account/directory
+// pairs used to mark a movie's source badge.
+func sourceBadgeMaps(sources []domain.LibrarySource) (map[string]string, map[[2]string]bool) {
+	providers := sourceProviders(sources)
+	mounted := make(map[[2]string]bool, len(sources))
+	for _, source := range sources {
+		if source.AccountID == "" || source.AccountID == domain.LocalAccountID {
+			continue
+		}
+		mounted[[2]string{source.AccountID, source.Directory.ID}] = true
+	}
+	return providers, mounted
+}
+
+// markFileFlags derives the source badge and the file-name flags (subtitle,
+// uncensored, cracked) for one page of movies from a single files query, then
+// checks indexed sidecar subtitles. Keeping the badges batched per page keeps
+// the query count constant regardless of the number of cards.
+func (s *Service) markFileFlags(ctx context.Context, movies []Movie, sources []domain.LibrarySource) error {
 	if len(movies) == 0 {
 		return nil
 	}
+	providers, mounted := sourceBadgeMaps(sources)
 	ids := make([]int, len(movies))
-	index := make(map[int]*Movie, len(movies))
 	for i := range movies {
 		ids[i] = movies[i].ID
-		index[movies[i].ID] = &movies[i]
 	}
-	files, err := s.database.File.Query().
-		Where(file.MovieIDIn(ids...)).
-		Select(file.FieldMovieID, file.FieldName).All(ctx)
+	flags, err := movieflags.Load(ctx, s.database, ids, providers, mounted)
 	if err != nil {
-		return fmt.Errorf("read library subtitle files: %w", err)
+		return err
 	}
-	for _, record := range files {
-		if record.MovieID == nil {
-			continue
+	for i := range movies {
+		if source, ok := flags.Source[movies[i].ID]; ok {
+			movies[i].Source = source
 		}
-		item, ok := index[*record.MovieID]
-		if !ok {
-			continue
+		if flags.HasSubtitle[movies[i].ID] {
+			movies[i].HasSubtitle = true
 		}
-		if subtitlemeta.HasChineseSubtitle(record.Name) {
-			item.HasSubtitle = true
+		if flags.HasUncensored[movies[i].ID] {
+			movies[i].HasUncensored = true
 		}
-		inf := magnet.Infer(record.Name)
-		if inf.HasUncensored {
-			item.HasUncensored = true
-		}
-		if inf.HasCracked {
-			item.HasCracked = true
-		}
-	}
-	tracks, err := s.database.Subtitle.Query().
-		Where(subtitle.MovieIDIn(ids...)).
-		Select(subtitle.FieldMovieID, subtitle.FieldName).All(ctx)
-	if err != nil {
-		return fmt.Errorf("read library subtitles: %w", err)
-	}
-	for _, track := range tracks {
-		if subtitlemeta.HasChineseSubtitle(track.Name) {
-			if item, ok := index[track.MovieID]; ok {
-				item.HasSubtitle = true
-			}
+		if flags.HasCracked[movies[i].ID] {
+			movies[i].HasCracked = true
 		}
 	}
 	return nil
@@ -697,41 +731,6 @@ func (s *Service) markWatchState(ctx context.Context, movies []Movie) error {
 	return nil
 }
 
-// cloudAddedOrder orders movies by the newest 115 upload time, newest first.
-// upload_time is the 115 "upt" value stored when the file was scanned, so it
-// reflects the real "joined 115" order rather than the local scan time.
-// Local-only movies have no 115 file and rank after every 115 title.
-func cloudAddedOrder(sources []domain.LibrarySource) movie.OrderOption {
-	return func(selector *sql.Selector) {
-		query := sql.Dialect(selector.Dialect()).String(func(b *sql.Builder) {
-			b.S("(SELECT MAX(").Ident(file.Table).S(".").Ident(file.FieldUploadTime).S(") FROM ").Ident(file.Table)
-			b.S(" WHERE ").Ident(file.Table).S(".").Ident(file.FieldMovieID).S(" = ").Ident(movie.Table).S(".").Ident(movie.FieldID)
-			b.S(" AND (")
-			first := true
-			for _, source := range sources {
-				if source.AccountID == "" || source.AccountID == domain.LocalAccountID {
-					continue
-				}
-				if !first {
-					b.S(" OR ")
-				}
-				first = false
-				b.S("(").Ident(file.Table).S(".").Ident(file.FieldAccountID).S(" = ? AND ").
-					Ident(file.Table).S(".").Ident(file.FieldRootID).S(" = ?)")
-			}
-			b.S(")) DESC")
-		})
-		args := make([]any, 0, len(sources)*2)
-		for _, source := range sources {
-			if source.AccountID == "" || source.AccountID == domain.LocalAccountID {
-				continue
-			}
-			args = append(args, source.AccountID, source.Directory.ID)
-		}
-		selector.OrderExpr(sql.Expr(query, args...))
-	}
-}
-
 func libraryEntity(id, name *string) *Entity {
 	if name == nil || *name == "" {
 		return nil
@@ -762,7 +761,7 @@ func normalizeSort(value string) string {
 
 func normalizeSource(value string) string {
 	switch value {
-	case "115", "local":
+	case "115", "guangya", "local":
 		return value
 	default:
 		return ""
@@ -788,7 +787,6 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	sources := s.mergeSources(ctx, mounts)
 	result := Page{Movies: []Movie{}, Page: filter.Page, Source: firstSource(mounts)}
 	scope := fileScope(sources)
-	cloudScope := cloudFileScope(sources)
 
 	preds := []predicate.Movie{movie.HasFilesWith(scope)}
 	if q := strings.TrimSpace(filter.Query); q != "" {
@@ -801,25 +799,20 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	switch filter.Source {
 	case "local":
 		preds = append(preds, movie.HasFilesWith(file.AccountIDEQ(domain.LocalAccountID)))
-	case "115":
-		if cloudScope == nil {
+	case "115", "guangya":
+		scoped := cloudFileScopeProvider(sources, filter.Source)
+		if scoped == nil {
 			return result, nil
 		}
-		preds = append(preds, movie.HasFilesWith(cloudScope))
+		preds = append(preds, movie.HasFilesWith(scoped))
 	}
-	if names := nonEmptyStrings(filter.TagNames); len(names) > 0 {
-		matched, err := s.database.Tag.Query().Where(tag.NameIn(names...)).Select(tag.FieldID).All(ctx)
-		if err != nil {
-			return result, fmt.Errorf("resolve tag filters: %w", err)
-		}
-		if len(matched) == 0 {
-			return result, nil
-		}
-		ids := make([]int, len(matched))
-		for i, item := range matched {
-			ids[i] = item.ID
-		}
-		preds = append(preds, movie.HasTagsWith(tag.IDIn(ids...)))
+	switch filter.ScrapeStatus {
+	case "done":
+		preds = append(preds, movie.ScrapeStatusEQ(movie.ScrapeStatusDone))
+	case "pending":
+		preds = append(preds, movie.ScrapeStatusEQ(movie.ScrapeStatusPending))
+	case "failed":
+		preds = append(preds, movie.ScrapeStatusEQ(movie.ScrapeStatusFailed))
 	}
 	if names := nonEmptyStrings(filter.ActorNames); len(names) > 0 {
 		matched, err := s.database.Actor.Query().Where(actor.NameIn(names...)).Select(actor.FieldID).All(ctx)
@@ -846,7 +839,9 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 		preds = append(preds, movie.Rating10GTE(highRatedThreshold))
 	}
 
-	total, err := s.database.Movie.Query().Where(preds...).Count(ctx)
+	total, err := s.cachedListingCount(browseCountKey(filter, sources), func() (int, error) {
+		return s.database.Movie.Query().Where(preds...).Count(ctx)
+	})
 	if err != nil {
 		return result, fmt.Errorf("count library movies: %w", err)
 	}
@@ -865,9 +860,6 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 		Select(browseScalarFields...).
 		WithActors(func(query *ent.ActorQuery) {
 			query.Select(actor.FieldID, actor.FieldProvider, actor.FieldSourceID, actor.FieldName).Order(ent.Asc(actor.FieldName), ent.Asc(actor.FieldID))
-		}).
-		WithTags(func(query *ent.TagQuery) {
-			query.Select(tag.FieldID, tag.FieldProvider, tag.FieldSourceID, tag.FieldName).Order(ent.Asc(tag.FieldName), ent.Asc(tag.FieldID))
 		})
 	switch filter.Sort {
 	case "rating":
@@ -875,11 +867,9 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	case "release":
 		query = query.Order(ent.Desc(movie.FieldReleaseDate), ent.Desc(movie.FieldID))
 	default:
-		order := []movie.OrderOption{ent.Desc(movie.FieldCreatedAt), ent.Desc(movie.FieldID)}
-		if cloudScope != nil {
-			order = append([]movie.OrderOption{cloudAddedOrder(sources)}, order...)
-		}
-		query = query.Order(order...)
+		// Newest additions first, across every source: "recent" is when the
+		// movie entered the library, not when its file was uploaded upstream.
+		query = query.Order(ent.Desc(movie.FieldCreatedAt), ent.Desc(movie.FieldID))
 	}
 	records, err := query.Offset(start).Limit(filter.Limit).All(ctx)
 	if err != nil {
@@ -891,10 +881,7 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 		items = append(items, movieItem(record))
 	}
 	result.Movies = items
-	if err := s.markCloudSources(ctx, result.Movies, cloudScope); err != nil {
-		return result, err
-	}
-	if err := s.markSubtitleStatus(ctx, result.Movies); err != nil {
+	if err := s.markFileFlags(ctx, result.Movies, sources); err != nil {
 		return result, err
 	}
 	if err := s.markWatchState(ctx, result.Movies); err != nil {
@@ -904,28 +891,16 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	return result, nil
 }
 
-// FilterOptions lists the tags, actors, makers and series present in the library
+// FilterOptions lists the actors, makers and series present in the library
 // scope so the browse page can offer deduplicated filters.
 func (s *Service) FilterOptions(ctx context.Context) (FilterOptions, error) {
 	result := FilterOptions{
-		Tags:   []FilterOption{},
 		Actors: []FilterOption{},
 		Makers: []FilterOption{},
 		Series: []FilterOption{},
 	}
 	scope := fileScope(s.cloudSources(ctx))
 	movieInScope := movie.HasFilesWith(scope)
-
-	tags, err := s.database.Tag.Query().
-		Where(tag.HasMoviesWith(movieInScope)).
-		Unique(true).
-		Order(ent.Asc(tag.FieldName)).
-		Select(tag.FieldName).
-		Strings(ctx)
-	if err != nil {
-		return result, fmt.Errorf("list filter tags: %w", err)
-	}
-	result.Tags = namedOptions(tags)
 
 	actors, err := s.database.Actor.Query().
 		Where(actor.HasMoviesWith(movieInScope)).

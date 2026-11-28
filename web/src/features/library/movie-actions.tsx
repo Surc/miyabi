@@ -1,8 +1,13 @@
-import { CaptionsIcon, PencilIcon, PlayIcon, RefreshCwIcon, SearchIcon } from 'lucide-react'
+import {
+  CaptionsIcon,
+  InfoIcon,
+  PencilIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  SearchIcon
+} from 'lucide-react'
 import { useContext, useState } from 'react'
 import { toast } from 'sonner'
-
-import { MovieDetailDialogContext } from '@/features/movie-detail/dialog-context'
 
 import { describeApiError, imageURL } from '@/api/client'
 import { useSearchMovies } from '@/api/discover'
@@ -21,6 +26,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { SubtitleDialog } from '@/features/library/subtitle-dialog'
+import { MovieDetailDialogContext } from '@/features/movie-detail/dialog-context'
 import { notifyTaskError, useNotifyScanTask } from '@/features/tasks/task-toast'
 
 export function LibraryMovieActions({
@@ -69,9 +75,6 @@ export function LibraryMovieActions({
   return (
     <>
       <ContextMenuContent>
-        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id })}>
-          影片详情
-        </ContextMenuItem>
         <ContextMenuItem
           disabled={busy}
           onClick={() =>
@@ -118,6 +121,10 @@ export function LibraryMovieActions({
         <ContextMenuItem disabled={launchingMpv} onClick={() => void playWithMpv()}>
           <PlayIcon />
           使用 MPV 播放
+        </ContextMenuItem>
+        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id })}>
+          <InfoIcon />
+          查看详情
         </ContextMenuItem>
       </ContextMenuContent>
       <SubtitleDialog movie={movie} open={managingSubtitles} onOpenChange={setManagingSubtitles} />

@@ -2,9 +2,9 @@ package monitor
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -15,35 +15,19 @@ import (
 )
 
 type mockDiscoverer struct {
-	mu           sync.Mutex
-	magnets      map[string][]domain.Magnet
-	magnetsErr   error
-	actorMovies  map[string][]domain.Movie
-	browseErr    error
-	summaryCalls int
+	mu          sync.Mutex
+	actorMovies map[string][]domain.Movie
+	browseErr   error
 }
 
 func newMockDiscoverer() *mockDiscoverer {
-	return &mockDiscoverer{magnets: map[string][]domain.Magnet{}, actorMovies: map[string][]domain.Movie{}}
+	return &mockDiscoverer{actorMovies: map[string][]domain.Movie{}}
 }
 
-func (m *mockDiscoverer) MovieSummary(_ context.Context, movieID string) (domain.MovieSummary, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.summaryCalls++
-	return domain.MovieSummary{ID: movieID, Code: "MOCK-" + movieID, Title: "Mock " + movieID, Cover: "https://example.com/cover.jpg", ReleaseDate: "2026-10-01"}, nil
-}
-
-func (m *mockDiscoverer) CatalogueMagnets(_ context.Context, movieID string) ([]domain.Magnet, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.magnets[movieID], m.magnetsErr
-}
-
-func (m *mockDiscoverer) CatalogueMagnetsByCode(_ context.Context, code string) ([]domain.Magnet, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.magnets[strings.TrimPrefix(code, "MOCK-")], m.magnetsErr
+// addMovie records a movie subscription the way an actor check does.
+func (f fixture) addMovie(ctx context.Context, movieID string, opts AddMovieOptions) (Item, error) {
+	return f.service.addMovie(ctx, domain.MovieSummary{ID: movieID, Code: "MOCK-" + movieID, Title: "Mock " + movieID,
+		Cover: "https://example.com/cover.jpg", ReleaseDate: "2026-10-01"}, opts)
 }
 
 func (m *mockDiscoverer) BrowseMovies(_ context.Context, options domain.BrowseOptions) ([]domain.Movie, error) {
@@ -55,33 +39,45 @@ func (m *mockDiscoverer) BrowseMovies(_ context.Context, options domain.BrowseOp
 	return m.actorMovies[options.EntityID], nil
 }
 
-type submission struct{ MovieID, Hash string }
-
-type mockOfflineAdder struct {
-	mu          sync.Mutex
-	submissions []submission
+// mockFANZA knows the actresses in ids by name and lists works by actress id.
+type mockFANZA struct {
+	mu         sync.Mutex
+	ids        map[string]string
+	works      map[string][]domain.Movie
+	resolveErr error
 }
 
-func (m *mockOfflineAdder) Add(_ context.Context, movieID, hash string) (domain.OfflineSubmission, error) {
+func (m *mockFANZA) ResolveActress(_ context.Context, names []string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.submissions = append(m.submissions, submission{movieID, hash})
-	return domain.OfflineSubmission{TaskID: len(m.submissions), Code: movieID, Hash: hash, Status: "running"}, nil
+	if m.resolveErr != nil {
+		return "", m.resolveErr
+	}
+	for _, name := range names {
+		if id := m.ids[name]; id != "" {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
-func (m *mockOfflineAdder) AddByCode(_ context.Context, movieID, _ string, hash string) (domain.OfflineSubmission, error) {
+func (m *mockFANZA) ActressWorks(_ context.Context, id string) ([]domain.Movie, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.submissions = append(m.submissions, submission{movieID, hash})
-	return domain.OfflineSubmission{TaskID: len(m.submissions), Code: movieID, Hash: hash, Status: "running"}, nil
+	return m.works[id], nil
 }
 
 type fixture struct {
 	service  *Service
 	discover *mockDiscoverer
-	offline  *mockOfflineAdder
-	tasks    *tasks.Service
-	client   *ent.Client
+	fanza    *mockFANZA
+	// identities overrides the default library actor, named by its key and
+	// browsed on JavDB under the same id.
+	identities map[string]ActorIdentity
+	// lookupErrors makes the library actor lookup fail for specific keys.
+	lookupErrors map[string]error
+	tasks        *tasks.Service
+	client       *ent.Client
 }
 
 func newFixture(t *testing.T) fixture {
@@ -91,26 +87,36 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	discover, offline := newMockDiscoverer(), &mockOfflineAdder{}
-	taskSvc := tasks.NewService(store.Client, tasks.NewRegistry())
-	return fixture{New(store.Client, discover, offline, taskSvc), discover, offline, taskSvc, store.Client}
+	f := fixture{discover: newMockDiscoverer(), identities: map[string]ActorIdentity{}, lookupErrors: map[string]error{},
+		fanza: &mockFANZA{ids: map[string]string{}, works: map[string][]domain.Movie{}},
+		tasks: tasks.NewService(store.Client, tasks.NewRegistry()), client: store.Client}
+	lookup := func(_ context.Context, key string) (ActorIdentity, error) {
+		if lookupErr := f.lookupErrors[key]; lookupErr != nil {
+			return ActorIdentity{}, lookupErr
+		}
+		if identity, ok := f.identities[key]; ok {
+			if identity.Key == "" {
+				identity.Key = key
+			}
+			return identity, nil
+		}
+		return ActorIdentity{Key: key, Name: key, Names: []string{key}, JavdbID: key}, nil
+	}
+	f.service = New(store.Client, f.discover, f.fanza, lookup, f.tasks)
+	return f
 }
 
 func TestMovieSubscriptionLifecycle(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
-	item, err := f.service.AddMovie(ctx, "m1", AddMovieOptions{})
-	if err != nil || item.Code != "MOCK-m1" || item.Status != subscription.StatusWaiting || !item.AutoDownload {
-		t.Fatalf("AddMovie: %#v %v", item, err)
+	item, err := f.addMovie(ctx, "m1", AddMovieOptions{})
+	if err != nil || item.Code != "MOCK-m1" {
+		t.Fatalf("addMovie: %#v %v", item, err)
 	}
-	if again, err := f.service.AddMovie(ctx, "m1", AddMovieOptions{}); err != nil || again.ID != item.ID || f.discover.summaryCalls != 1 {
-		t.Fatalf("re-adding a waiting subscription must be a no-op without a catalogue lookup: %#v %v calls=%d", again, err, f.discover.summaryCalls)
+	if again, err := f.addMovie(ctx, "m1", AddMovieOptions{}); err != nil || again.ID != item.ID {
+		t.Fatalf("re-adding a recorded work must be a no-op: %#v %v", again, err)
 	}
 	if list, err := f.service.List(ctx, "movie", 1, 10); err != nil || len(list) != 1 {
 		t.Fatalf("List: %d %v", len(list), err)
-	}
-	updated, err := f.service.Update(ctx, item.ID, UpdateOptions{AutoDownload: new(false)})
-	if err != nil || updated.AutoDownload {
-		t.Fatalf("Update: %#v %v", updated, err)
 	}
 	if _, err := f.service.Update(ctx, item.ID, UpdateOptions{Status: new("paused")}); !domain.IsKind(err, domain.KindInvalid) {
 		t.Fatalf("pausing a movie subscription must be rejected as invalid, got %v", err)
@@ -123,33 +129,39 @@ func TestMovieSubscriptionLifecycle(t *testing.T) {
 	}
 }
 
-func TestReAddingFinishedSubscriptionOnlyResetsForUsers(t *testing.T) {
+func TestRemovingActorDropsOnlyItsOwnWorks(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
-	item, _ := f.service.AddMovie(ctx, "m1", AddMovieOptions{})
-	f.discover.magnets["m1"] = []domain.Magnet{{Hash: "h1", Name: "MOCK-m1", HasSubtitle: true}}
-	if added, err := f.service.EnqueueSingle(ctx, item.ID); err != nil || added.Status != subscription.StatusAdded {
-		t.Fatalf("EnqueueSingle: %#v %v", added, err)
+	shared := domain.Movie{ID: "shared", Code: "SHARED-001", ReleaseDate: "2099-01-01"}
+	for _, id := range []string{"act1", "act2"} {
+		f.discover.actorMovies[id] = []domain.Movie{{ID: "new-" + id, Code: "NEW-" + id, ReleaseDate: "2099-01-01"}, shared}
 	}
-	spawned, err := f.service.addMovie(ctx, domain.MovieSummary{ID: "m1"}, AddMovieOptions{OriginID: new(99)})
-	if err != nil || spawned.ID != item.ID || spawned.Status != subscription.StatusAdded {
-		t.Fatalf("an actor-spawned add must leave an added subscription alone: %#v %v", spawned, err)
+	// The co-starred work is recorded once, under the first actor.
+	first, _ := f.service.AddActor(ctx, "act1")
+	second, _ := f.service.AddActor(ctx, "act2")
+	if err := f.service.Check(ctx); err != nil {
+		t.Fatal(err)
 	}
-	rearmed, err := f.service.AddMovie(ctx, "m1", AddMovieOptions{})
-	if err != nil || rearmed.Status != subscription.StatusWaiting || rearmed.Hash != "" {
-		t.Fatalf("a user re-add must re-arm: %#v %v", rearmed, err)
+	if err := f.service.Remove(ctx, first.ID); err != nil {
+		t.Fatal(err)
 	}
-	if len(f.offline.submissions) != 1 {
-		t.Fatalf("expected exactly one 115 submission, got %d", len(f.offline.submissions))
+	feed, err := f.service.ActorFeed(ctx, 0, 1, 10)
+	if err != nil || len(feed) != 2 {
+		t.Fatalf("only the unfollowed actor's own work must leave the feed: %#v %v", feed, err)
+	}
+	for _, item := range feed {
+		if item.TargetID == "new-act1" || *item.OriginID != second.ID {
+			t.Fatalf("remaining works must belong to the followed actor: %#v", feed)
+		}
 	}
 }
 
 func TestSubscriptionSettings(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
 	cfg, err := f.service.Config(ctx)
-	if err != nil || !cfg.MovieAutoDownload || cfg.ActorAutoDownload || cfg.CheckTime != "00:00" || cfg.Preferences != magnet.DefaultPreferences() {
+	if err != nil || cfg.CheckTime != "00:00" || cfg.Preferences != magnet.DefaultPreferences() {
 		t.Fatalf("default config mismatch: %#v %v", cfg, err)
 	}
-	cfg.ActorAutoDownload, cfg.CheckTime, cfg.Preferences.Subtitle = true, "05:30", magnet.PreferenceRequired
+	cfg.CheckTime, cfg.Preferences.Subtitle = "05:30", magnet.PreferenceRequired
 	cfg.Download.AutoSwitch = false
 	if _, err := f.service.UpdateConfig(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -179,15 +191,18 @@ func TestSubscriptionTargetsAndPagination(t *testing.T) {
 	f.discover.actorMovies["act1"] = []domain.Movie{
 		{ID: "m-spawned", Code: "SPAWN-001", Title: "Spawned Movie", ReleaseDate: "2099-11-01", Actors: []domain.Actor{{ID: "act1", Name: "Actor 1"}}},
 	}
-	actor, err := f.service.AddActor(ctx, "act1", AddActorOptions{Title: "Actor 1"})
+	actor, err := f.service.AddActor(ctx, "act1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	m1, err := f.service.AddMovie(ctx, "m1", AddMovieOptions{})
+	if err := f.service.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m1, err := f.addMovie(ctx, "m1", AddMovieOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2, err := f.service.AddMovie(ctx, "m2", AddMovieOptions{})
+	m2, err := f.addMovie(ctx, "m2", AddMovieOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,9 +307,7 @@ func TestActorSubscription_ConstraintErrorRecoversWithoutRecursion(t *testing.T)
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errors[idx] = f.service.AddActor(ctx, "act-race", AddActorOptions{
-				Title: "Actor Race",
-			})
+			results[idx], errors[idx] = f.service.AddActor(ctx, "act-race")
 		}(i)
 	}
 	wg.Wait()
@@ -314,5 +327,23 @@ func TestActorSubscription_ConstraintErrorRecoversWithoutRecursion(t *testing.T)
 	}
 	if count != 1 {
 		t.Fatalf("expected exactly 1 subscription created, got %d", count)
+	}
+}
+
+func TestResumingBeforeTheFirstCheckSchedulesItNow(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	actor, err := f.service.AddActor(ctx, "actor-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.Update(ctx, actor.ID, UpdateOptions{Status: new("paused")}); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := f.service.Update(ctx, actor.ID, UpdateOptions{Status: new("active")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.NextCheckAt == nil || resumed.NextCheckAt.After(time.Now().Add(time.Minute)) {
+		t.Fatalf("resuming before the first check must schedule it now: %#v", resumed)
 	}
 }

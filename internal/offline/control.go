@@ -18,16 +18,16 @@ import (
 )
 
 func (s *Service) Cancel(ctx context.Context, id int) (domain.OfflineSubmission, error) {
-	return s.advance(ctx, id, actionCancel)
+	return s.advance(ctx, id, actionCancel, nil)
 }
 
 func (s *Service) TryNext(ctx context.Context, id int) (domain.OfflineSubmission, error) {
-	return s.advance(ctx, id, "next")
+	return s.advance(ctx, id, "next", nil)
 }
 
 // advance serializes controls and observations for one stable task ID. Remote
 // calls run outside database transactions and retain a bounded shutdown lease.
-func (s *Service) advance(ctx context.Context, id int, requested string) (domain.OfflineSubmission, error) {
+func (s *Service) advance(ctx context.Context, id int, requested string, cache *remoteTaskCache) (domain.OfflineSubmission, error) {
 	unlock, err := s.lockTask(ctx, id)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
@@ -79,7 +79,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string) (domain
 		state.Manual = requested == "next"
 		state.Reason = "下载长时间无进展"
 		if record.Status == offlinedownload.StatusFailed {
-			state.Reason = "115 离线任务失败"
+			state.Reason = "网盘离线任务失败"
 		}
 	}
 	if state.Action == "" {
@@ -129,9 +129,20 @@ func (s *Service) advance(ctx context.Context, id int, requested string) (domain
 	}
 	s.tasks.NotifyOfflineChanged()
 	if state.Action == actionSubmit {
-		err = s.resumeSubmission(ctx, sess, record, state)
+		err = s.resumeSubmission(ctx, sess, record, state, cache)
 	} else {
-		err = s.removeCurrent(ctx, sess, record, state)
+		err = s.removeCurrent(ctx, sess, record, state, cache)
+		if err == nil && state.Action == actionSubmit {
+			if updated, getErr := s.database.OfflineDownload.Get(ctx, id); getErr != nil {
+				err = getErr
+			} else {
+				record = updated
+				state = recovery(record, prefs)
+				submitCtx, cancelSubmit := context.WithTimeout(context.WithoutCancel(ctx), s.submitTimeout)
+				err = s.resumeSubmission(submitCtx, sess, record, state, cache)
+				cancelSubmit()
+			}
+		}
 	}
 	if err != nil {
 		return domain.OfflineSubmission{}, s.deferAction(ctx, record, state, err)
@@ -141,15 +152,16 @@ func (s *Service) advance(ctx context.Context, id int, requested string) (domain
 		return domain.OfflineSubmission{}, err
 	}
 	s.tasks.NotifyOfflineChanged()
+	s.wakeSync()
 	return s.submission(ctx, record, source)
 }
 
-func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery) error {
+func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache) error {
 	hash := record.InfoHash
 	if hash == "" && state.ED2KURI == "" {
 		hash = currentHash(record)
 	}
-	remote, found, err := s.lookupRemoteTask(ctx, sess, hash, state.ED2KURI)
+	remote, found, err := s.lookupRemoteTask(ctx, sess, hash, state.ED2KURI, cache)
 	if err != nil {
 		return err
 	}
@@ -174,7 +186,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	}
 	if state.Action == actionSwitch && !state.RemovalStarted {
 		if !found {
-			return domain.E(domain.KindConflict, "115 中未找到原任务，请确认下载结果后重试", nil)
+			return domain.E(domain.KindConflict, "网盘中未找到原任务，请确认下载结果后重试", nil)
 		}
 		// A fresh observation always wins over an earlier stall decision.
 		if !state.Manual && remote.Status != pan.OfflineStatusFailed && (remote.ProgressUnknown || rawProgress(remote) > state.Progress || remote.Status == pan.OfflineStatusWaiting) {
@@ -211,6 +223,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 		if err := sess.RemoveOffline(ctx, remote.Hash); err != nil {
 			return err
 		}
+		cache.delete(hash)
 	}
 	return sess.Commit(ctx, func(tx *ent.Tx) error {
 		update := tx.OfflineDownload.UpdateOneID(record.ID).ClearError()
@@ -232,7 +245,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	})
 }
 
-func (s *Service) resumeSubmission(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery) error {
+func (s *Service) resumeSubmission(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache) error {
 	hash := currentHash(record)
 	other, err := s.database.OfflineDownload.Query().Where(offlinedownload.AccountIDEQ(record.AccountID),
 		candidateHash(hash), offlinedownload.StatusEQ(offlinedownload.StatusRunning), offlinedownload.IDNEQ(record.ID)).Exist(ctx)
@@ -247,13 +260,13 @@ func (s *Service) resumeSubmission(ctx context.Context, sess drive.Session, reco
 		if state.ED2KURI != "" {
 			infoHash = record.InfoHash
 		}
-		remote, found, err := s.lookupRemoteTask(ctx, sess, infoHash, state.ED2KURI)
+		remote, found, err := s.lookupRemoteTask(ctx, sess, infoHash, state.ED2KURI, cache)
 		if err != nil {
 			return err
 		}
 		if found && (remote.Status == pan.OfflineStatusWaiting || remote.Status == pan.OfflineStatusRunning || remote.Status == pan.OfflineStatusDone) {
 			if remote.DirectoryID != record.DirectoryID {
-				return domain.E(domain.KindConflict, "115 任务位于其他目录", nil)
+				return domain.E(domain.KindConflict, "网盘任务位于其他目录", nil)
 			}
 			if remote.Status == pan.OfflineStatusDone {
 				remote, err = resolveED2KCompletion(ctx, sess, remote, state.ED2KURI)
@@ -268,7 +281,7 @@ func (s *Service) resumeSubmission(ctx context.Context, sess drive.Session, reco
 	if err := sess.Commit(ctx, func(tx *ent.Tx) error { return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx) }); err != nil {
 		return err
 	}
-	remote, err := s.submit(ctx, sess, hash, state.ED2KURI)
+	remote, err := s.submit(ctx, sess, hash, state.ED2KURI, cache)
 	if err != nil {
 		return err
 	}

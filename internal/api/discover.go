@@ -9,6 +9,8 @@ import (
 	"github.com/ppxb/miyabi/internal/catalogue"
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	mediaimage "github.com/ppxb/miyabi/internal/image"
+	"github.com/ppxb/miyabi/internal/javdb"
 )
 
 type CatalogueManager interface {
@@ -17,9 +19,8 @@ type CatalogueManager interface {
 	MovieDetail(context.Context, string) (catalogue.MovieDetail, error)
 	ResolveMovieID(context.Context, string) (string, error)
 	MovieStates(context.Context, []catalogue.MovieIdentity) ([]catalogue.MovieStateItem, error)
-	Magnets(context.Context, string) ([]catalogue.Magnet, error)
 	ED2KResources(context.Context, string, int) (domain.ED2KPage, error)
-	MagnetsByCode(context.Context, string) ([]catalogue.Magnet, error)
+	MagnetsByCode(ctx context.Context, code, javdbID string) ([]catalogue.Magnet, error)
 	Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
 	Media(context.Context, string) (domain.Media, error)
 	LocalRecommendations(context.Context, domain.MovieMetadata) ([]domain.MovieReference, []domain.MovieReference, error)
@@ -37,6 +38,11 @@ type discoverSearchQuery struct {
 	Page     int    `form:"page,default=1" binding:"min=1"`
 	Limit    int    `form:"limit,default=20" binding:"min=1,max=100"`
 	SameCode bool   `form:"same_code"`
+}
+
+// MediaFetcher downloads images for the image proxy.
+type MediaFetcher interface {
+	Media(context.Context, string) (domain.Media, error)
 }
 
 type discoverBrowseQuery struct {
@@ -77,7 +83,8 @@ func discoverMovieStatesHandler(discover CatalogueManager) gin.HandlerFunc {
 }
 
 type imageQuery struct {
-	URL string `form:"url" binding:"required,url"`
+	URL   string `form:"url" binding:"required,url"`
+	Width int    `form:"w" binding:"omitempty,min=1,max=1600"`
 }
 
 func discoverSearchHandler(discover CatalogueManager) gin.HandlerFunc {
@@ -118,7 +125,27 @@ func discoverBrowseHandler(discover CatalogueManager) gin.HandlerFunc {
 			Page:       query.Page,
 			Limit:      query.Limit,
 		})
+		if err == nil {
+			trimBrowseMovies(movies)
+		}
 		respond(c, movies, err)
+	}
+}
+
+// trimBrowseMovies keeps browse pages to the fields their cards need. Cast,
+// tags, previews and plot belong to the detail response, which is fetched when
+// a card opens; dropping them here avoids transferring them twice.
+func trimBrowseMovies(movies []catalogue.Movie) {
+	for i := range movies {
+		movie := &movies[i]
+		movie.Plot = ""
+		movie.PreviewImages = []domain.PreviewImage{}
+		movie.PreviewVideo = ""
+		movie.MagnetsCount = 0
+		movie.HasPreview = false
+		movie.Actors = []domain.Actor{}
+		movie.Tags = []domain.Tag{}
+		movie.FieldSources = nil
 	}
 }
 
@@ -201,7 +228,8 @@ func discoverTagsHandler(discover CatalogueManager) gin.HandlerFunc {
 }
 
 type discoverMagnetsQuery struct {
-	Code string `form:"code" binding:"omitempty,max=200"`
+	Code    string `form:"code" binding:"omitempty,max=200"`
+	JavdbID string `form:"javdb_id" binding:"omitempty,max=64"`
 }
 
 func discoverMagnetsHandler(discover CatalogueManager) gin.HandlerFunc {
@@ -214,15 +242,26 @@ func discoverMagnetsHandler(discover CatalogueManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		// A known code lets magnets bypass the JavDB detail lookup; without it we
-		// still fall back to the movie-ID path for older clients.
-		var magnets []catalogue.Magnet
-		var err error
-		if code := codeid.Normalize(query.Code); codeid.Valid(uri.ID) && codeid.Valid(code) {
-			magnets, err = discover.MagnetsByCode(c.Request.Context(), code)
-		} else {
-			magnets, err = discover.Magnets(c.Request.Context(), uri.ID)
+		code := codeid.Normalize(query.Code)
+		if code == "" {
+			code = codeid.Normalize(uri.ID)
 		}
+		if !codeid.Valid(code) {
+			if legacy, ok := discover.(interface {
+				Magnets(context.Context, string) ([]catalogue.Magnet, error)
+			}); ok && javdb.ValidMovieID(uri.ID) && query.Code == "" {
+				magnets, err := legacy.Magnets(c.Request.Context(), uri.ID)
+				respond(c, magnets, err)
+				return
+			}
+			respond(c, nil, domain.E(domain.KindInvalid, "缺少有效番号，无法查询磁力", nil))
+			return
+		}
+		javdbID := query.JavdbID
+		if javdbID == "" && javdb.ValidMovieID(uri.ID) && !codeid.Valid(uri.ID) {
+			javdbID = uri.ID
+		}
+		magnets, err := discover.MagnetsByCode(c.Request.Context(), code, javdbID)
 		respond(c, magnets, err)
 	}
 }
@@ -244,21 +283,35 @@ func discoverED2KHandler(discover CatalogueManager) gin.HandlerFunc {
 	}
 }
 
-func imageHandler(discover interface {
-	Media(context.Context, string) (domain.Media, error)
-}) gin.HandlerFunc {
+func imageHandler(discover MediaFetcher, images *mediaimage.Cache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[imageQuery](c)
 		if !ok {
 			return
+		}
+		var key string
+		if query.Width > 0 && images != nil {
+			key = mediaimage.ThumbnailKey(query.URL, query.Width)
+			if body, err := images.Read(key); err == nil {
+				c.Header("Cache-Control", "public, max-age=86400")
+				c.Data(http.StatusOK, "image/jpeg", body)
+				return
+			}
 		}
 		media, err := discover.Media(c.Request.Context(), query.URL)
 		if err != nil {
 			c.Error(err)
 			return
 		}
+		contentType := media.ContentType
+		if query.Width > 0 && images != nil {
+			if body, resized := mediaimage.Thumbnail(media.Body, query.Width); resized {
+				media.Body, contentType = body, "image/jpeg"
+				_ = images.Write(key, body)
+			}
+		}
 		c.Header("Cache-Control", "public, max-age=86400")
-		c.Data(http.StatusOK, media.ContentType, media.Body)
+		c.Data(http.StatusOK, contentType, media.Body)
 	}
 }
 

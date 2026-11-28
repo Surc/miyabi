@@ -11,12 +11,6 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 )
 
-type AddActorOptions struct {
-	Title        string
-	Cover        string
-	AutoDownload *bool
-}
-
 func (service *Service) existingActor(ctx context.Context, actorID string) (Item, bool, error) {
 	existing, err := service.database.Subscription.Query().
 		Where(subscription.KindEQ(subscription.KindActor), subscription.TargetIDEQ(actorID)).Only(ctx)
@@ -33,81 +27,62 @@ func (service *Service) existingActor(ctx context.Context, actorID string) (Item
 	return item, true, err
 }
 
-// AddActor subscribes to an actor. The current works page becomes the cursor
-// baseline, unreleased works are tracked right away, and later releases
-// arrive through the daily check. Re-adding a paused subscription resumes it.
-func (service *Service) AddActor(ctx context.Context, actorID string, opts AddActorOptions) (Item, error) {
-	if item, found, err := service.existingActor(ctx, actorID); err != nil || found {
-		return item, err
-	}
-
-	movies, err := service.browseActor(ctx, actorID)
+// AddActor follows a library actor by key. The subscription is recorded and
+// scheduled for the next background monitor run: resolving the actor's
+// FANZA/JavDB ids and taking the first works baseline happen on that check, so
+// following never waits on an upstream query. Re-adding a paused subscription
+// resumes it.
+func (service *Service) AddActor(ctx context.Context, actorKey string) (Item, error) {
+	identity, err := service.actors(ctx, actorKey)
 	if err != nil {
 		return Item{}, err
 	}
-	title, cover := opts.Title, opts.Cover
-	for _, movie := range movies {
-		for _, actor := range movie.Actors {
-			if actor.ID != actorID {
-				continue
-			}
-			if title == "" {
-				title = actor.Name
-			}
-			if cover == "" {
-				cover = actor.Avatar
-			}
-		}
+	// Subscriptions are stored under the canonical key, whatever spelling came in.
+	actorKey = identity.Key
+	if item, found, err := service.existingActor(ctx, actorKey); err != nil || found {
+		return item, err
 	}
-	if title == "" {
-		title = actorID
-	}
-
-	cfg := service.config(ctx)
-	autoDownload := cfg.ActorAutoDownload
-	if opts.AutoDownload != nil {
-		autoDownload = *opts.AutoDownload
-	}
-	now := time.Now()
-	today := now.Format(dateLayout)
 	record, err := service.database.Subscription.Create().
-		SetKind(subscription.KindActor).SetTargetID(actorID).SetTitle(title).SetCover(cover).
-		SetAutoDownload(autoDownload).SetStatus(subscription.StatusActive).
-		SetCursor(snapshotCursor(movies, today).encode()).SetNextCheckAt(nextDaily(now, cfg.CheckTime)).Save(ctx)
+		SetKind(subscription.KindActor).SetTargetID(actorKey).SetTitle(identity.Name).SetCover(identity.Avatar).
+		SetFanzaID(identity.FanzaID).SetJavdbID(identity.JavdbID).SetStatus(subscription.StatusActive).
+		SetNextCheckAt(time.Now()).Save(ctx)
 	if err != nil {
 		if ent.IsConstraintError(err) {
-			if item, found, findErr := service.existingActor(ctx, actorID); findErr == nil && found {
+			if item, found, findErr := service.existingActor(ctx, actorKey); findErr == nil && found {
 				return item, nil
 			}
 		}
 		return Item{}, fmt.Errorf("create actor subscription: %w", err)
 	}
-	for _, movie := range movies {
-		if movie.ReleaseDate == "" || movie.ReleaseDate >= today {
-			service.spawnMovie(ctx, record, movie)
-		}
-	}
 	service.tasks.NotifyMonitorChanged()
 	return subscriptionItem(record), nil
 }
 
-func (service *Service) browseActor(ctx context.Context, actorID string) ([]domain.Movie, error) {
+// actorWorks lists an actor's newest works from FANZA, or from JavDB when the
+// actor has no FANZA id.
+func (service *Service) actorWorks(ctx context.Context, fanzaID, javdbID string) ([]domain.Movie, error) {
+	if fanzaID != "" {
+		movies, err := service.fanza.ActressWorks(ctx, fanzaID)
+		if err != nil {
+			return nil, fmt.Errorf("list FANZA actress %s works: %w", fanzaID, err)
+		}
+		return movies, nil
+	}
 	movies, err := service.discover.BrowseMovies(ctx, domain.BrowseOptions{
-		EntityType: domain.EntityActor, EntityID: actorID,
+		EntityType: domain.EntityActor, EntityID: javdbID,
 		Sort: "release", Order: "desc", Page: 1, Limit: actorFeedPageSize,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("browse actor %s works: %w", actorID, err)
+		return nil, fmt.Errorf("browse JavDB actor %s works: %w", javdbID, err)
 	}
 	return movies, nil
 }
 
-// spawnMovie tracks one work of an actor subscription, inheriting its
-// auto-download setting. Failures are logged; one bad title must not stop
-// the actor check.
+// spawnMovie records one new work of an actor subscription. Failures are
+// logged; one bad title must not stop the actor check.
 func (service *Service) spawnMovie(ctx context.Context, origin *ent.Subscription, movie domain.Movie) {
 	summary := domain.MovieSummary{ID: movie.ID, Code: movie.Code, Title: movie.Title, Cover: movie.Cover, ReleaseDate: movie.ReleaseDate}
-	opts := AddMovieOptions{AutoDownload: &origin.AutoDownload, OriginID: &origin.ID}
+	opts := AddMovieOptions{OriginID: &origin.ID}
 	if _, err := service.addMovie(ctx, summary, opts); err != nil {
 		slog.WarnContext(ctx, "actor subscription could not track a work", "actor", origin.Title, "code", movie.Code, "error", err)
 	}

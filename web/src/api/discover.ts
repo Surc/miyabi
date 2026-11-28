@@ -2,7 +2,7 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 
 import { apiGet } from './client'
 import type { Cached } from './browse-cache'
-import { discoverKeys, findCachedMovieCard } from './movie-detail-cache'
+import { discoverKeys, findCachedJavdbID, findCachedMovieCard } from './movie-detail-cache'
 
 export type ReleaseStatus = 'unknown' | 'released' | 'upcoming'
 export type Zone = 'censored' | 'uncensored' | 'western' | 'fc2' | 'anime'
@@ -49,7 +49,6 @@ export type NamedEntity = {
 }
 
 export type DiscoverMovie = {
-  sources?: Array<{ provider: string; id: string }>
   readonly rating_source?: string
   readonly rating_max?: number
   id: string
@@ -75,6 +74,8 @@ export type DiscoverMovie = {
   maker?: NamedEntity
   director?: NamedEntity
   release_status: ReleaseStatus
+  // Provider ids; JavDB catalogue cards carry their JavDB id here.
+  sources?: Array<{ provider: string; id: string }>
 }
 
 export type DiscoverMovieDetail = DiscoverMovie & {
@@ -128,6 +129,9 @@ export function useDiscoverMovies(params: BrowseMoviesParams) {
   return useQuery({
     queryKey: discoverKeys.movies(params),
     placeholderData: keepPreviousData,
+    // Matches the server's one-minute list cache: revisiting a page or tab
+    // reuses the response instead of asking again.
+    staleTime: 60_000,
     queryFn: ({ signal }) =>
       apiGet<DiscoverMovie[]>(
         '/api/discover/movies',
@@ -179,13 +183,17 @@ function cardToDetail(movie: DiscoverMovie): DiscoverMovieDetail {
   }
 }
 
-export function useDiscoverMagnets(id: string, code?: string) {
+// JavDB magnets join only when the movie's JavDB id is known: from a cached
+// catalogue card here, or from the library record on the server.
+export function useDiscoverMagnets(id: string, code?: string, knownJavdbID?: string) {
+  const client = useQueryClient()
+  const javdbID = knownJavdbID ?? findCachedJavdbID(client, id)
   return useQuery({
-    queryKey: discoverKeys.magnets(id, code),
+    queryKey: discoverKeys.magnets(id, code, javdbID),
     queryFn: ({ signal }) =>
       apiGet<DiscoverMagnet[]>(
         `/api/discover/movies/${encodeURIComponent(id)}/magnets`,
-        code ? { code } : undefined,
+        { code, javdb_id: javdbID },
         signal
       ),
     staleTime: 60_000,

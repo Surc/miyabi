@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { HISTORY_PAGE_SIZE, useClearHistory, useHistory } from '@/api/history'
 import { AppPage } from '@/components/app-page'
@@ -17,29 +17,45 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
+import { historyToCard } from '@/features/library/history-card'
 import { LibraryMovieCard } from '@/features/library/movie-card'
 import { LazyLibraryPlayerDialog } from '@/features/library/player-dialog-lazy'
+import { TrashIcon } from 'lucide-react'
 
 export function HistoryPage({
   page,
   onPageChange
 }: {
   page: number
-  onPageChange: (page: number) => void
+  onPageChange: (page: number, options?: { replace?: boolean }) => void
 }) {
   const history = useHistory(page)
   const clear = useClearHistory()
   const [confirming, setConfirming] = useState(false)
   const [playingId, setPlayingId] = useState<number | null>(null)
+  const totalPages = Math.max(1, Math.ceil((history.data?.total ?? 0) / HISTORY_PAGE_SIZE))
+  const dataPage = history.data?.page
+  // Only the current page's own result may trigger a redirect; placeholder
+  // data from the previous page can carry an outdated total.
+  const pageOutOfRange = dataPage === page && page > totalPages
+  // keepPreviousData keeps the out-of-range page while the redirect target
+  // loads; keep showing the redirect state instead of an empty history.
+  const redirecting =
+    pageOutOfRange || (history.isPlaceholderData && dataPage !== undefined && dataPage > totalPages)
+
+  useEffect(() => {
+    if (pageOutOfRange) onPageChange(totalPages, { replace: true })
+  }, [pageOutOfRange, totalPages, onPageChange])
 
   return (
     <AppPage>
       <PageHeader title="观看历史" description="继续观看与最近播放" inlineActions>
-        {history.data && history.data.total > 0 ? (
-          <Button type="button" variant="outline" size="sm" onClick={() => setConfirming(true)}>
+        {history.data && history.data.total > 0 && (
+          <Button type="button" variant="destructive" onClick={() => setConfirming(true)}>
+            <TrashIcon data-icon="inline-start" />
             清空历史
           </Button>
-        ) : null}
+        )}
       </PageHeader>
 
       {history.isPending ? (
@@ -50,30 +66,20 @@ export function HistoryPage({
           onRetry={() => void history.refetch()}
           retrying={history.isFetching}
         />
+      ) : redirecting ? (
+        <EmptyState className="min-h-0 flex-1 py-12" title="正在返回最后一页…" />
       ) : history.data.items.length === 0 ? (
-        <EmptyState className="min-h-0 flex-1 py-12" title="还没有观看记录，去媒体库播放一部吧" />
+        <EmptyState className="min-h-0 flex-1 py-12" title="还没有观看记录" />
       ) : (
         <>
           <MovieGridLayout>
             {history.data.items.map(item => {
-              const percent =
-                item.duration > 0
-                  ? Math.max(0, Math.min(100, Math.round((item.position / item.duration) * 100)))
-                  : 0
+              const { movie, progress } = historyToCard(item)
               return (
                 <LibraryMovieCard
                   key={item.movie_id}
-                  movie={{
-                    id: item.movie_id,
-                    code: item.code,
-                    title: item.title,
-                    cover: item.cover,
-                    rating: item.rating ?? 0,
-                    actors: item.actors ?? [],
-                    source: item.source,
-                    has_subtitle: item.has_subtitle
-                  }}
-                  progress={percent}
+                  movie={movie}
+                  progress={progress}
                   onPlay={() => setPlayingId(item.movie_id)}
                 />
               )
@@ -81,7 +87,7 @@ export function HistoryPage({
           </MovieGridLayout>
           <ListPagination
             page={page}
-            totalPages={Math.max(1, Math.ceil(history.data.total / HISTORY_PAGE_SIZE))}
+            totalPages={totalPages}
             hasMore={history.data.has_more}
             disabled={history.isFetching}
             onPageChange={onPageChange}

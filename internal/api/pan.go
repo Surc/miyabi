@@ -14,6 +14,8 @@ type DriveManager interface {
 	AccountStatusFor(context.Context, string) (drive.AccountStatus, error)
 	BeginLogin(context.Context) (drive.LoginSession, error)
 	LoginStatus(context.Context, string) (drive.LoginStatus, error)
+	BeginGuangyaLogin(context.Context) (drive.GuangyaLoginSession, error)
+	GuangyaLoginStatus(context.Context, string) (drive.LoginStatus, error)
 	DisconnectAccount(context.Context, string) error
 	FilesFor(context.Context, string, string, int) (pan.FilePage, error)
 	SelectDirectoryForAccount(context.Context, string, string) (domain.LibraryDirectory, error)
@@ -127,6 +129,24 @@ func panLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
 			return
 		}
 		status, err := pan.LoginStatus(c.Request.Context(), uri.ID)
+		respond(c, status, err)
+	}
+}
+
+func panBeginGuangyaLoginHandler(pan DriveManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		session, err := pan.BeginGuangyaLogin(c.Request.Context())
+		respond(c, session, err)
+	}
+}
+
+func panGuangyaLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uri, ok := bindURI[panLoginURI](c)
+		if !ok {
+			return
+		}
+		status, err := pan.GuangyaLoginStatus(c.Request.Context(), uri.ID)
 		respond(c, status, err)
 	}
 }

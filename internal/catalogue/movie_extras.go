@@ -40,7 +40,7 @@ func (e *MovieExtras) Close() {
 }
 func (e *MovieExtras) film(ctx context.Context, code string) (javlibrary.Film, error) {
 	code = codeid.Normalize(code)
-	return e.films.get(ctx, libraryCacheKey(ctx, code), func(ctx context.Context) (javlibrary.Film, error) { return e.library.Lookup(ctx, code) })
+	return e.films.getDefault(ctx, libraryCacheKey(ctx, code), func(ctx context.Context) (javlibrary.Film, error) { return e.library.Lookup(ctx, code) })
 }
 func (e *MovieExtras) JavLibraryRating(ctx context.Context, code string) (domain.ExternalRating, error) {
 	if e.rating != nil {
@@ -69,7 +69,7 @@ func (e *MovieExtras) MovieComments(ctx context.Context, source, id, code string
 			return empty, nil
 		}
 		key := fmt.Sprintf("javlibrary:%s:%d", film.ID, page)
-		result, err = e.comments.get(ctx, libraryCacheKey(ctx, key), func(ctx context.Context) (domain.MovieComments, error) { return e.library.Comments(ctx, film.ID, page) })
+		result, err = e.comments.getDefault(ctx, libraryCacheKey(ctx, key), func(ctx context.Context) (domain.MovieComments, error) { return e.library.Comments(ctx, film.ID, page) })
 	default:
 		return empty, domain.E(domain.KindInvalid, "不支持的评论来源", nil)
 	}

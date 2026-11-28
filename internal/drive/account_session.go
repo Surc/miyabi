@@ -15,6 +15,8 @@ import (
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
 	drive       *Drive
+	client      Client
+	provider    string
 	accountID   string
 	source      domain.LibrarySource
 	credVersion uint64
@@ -56,14 +58,19 @@ func (s *accountSession) checkCredentials(ctx context.Context) error {
 }
 
 func accountWithToken[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
+	tokens, err := s.drive.accountToken(ctx, s.accountID)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return useToken(ctx, s, tokens, request)
+}
+
+func useToken[T any](ctx context.Context, s *accountSession, tokens pan.Tokens, request func(string) (T, error)) (T, error) {
 	var zero T
 	refreshed := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return zero, err
-		}
-		tokens, err := s.drive.accountToken(ctx, s.accountID)
-		if err != nil {
 			return zero, err
 		}
 		if tokens.AccessToken == "" {
@@ -79,6 +86,11 @@ func accountWithToken[T any](ctx context.Context, s *accountSession, request fun
 		if err := s.drive.refreshAccountTokens(ctx, s.accountID); err != nil {
 			return zero, err
 		}
+		next, err := s.drive.accountToken(ctx, s.accountID)
+		if err != nil {
+			return zero, err
+		}
+		tokens = next
 		refreshed = true
 	}
 }
@@ -87,19 +99,24 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 	result := d.accountRefresh.DoChan(accountID, func() (any, error) {
 		refreshContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamTimeout)
 		defer cancel()
-		tokens, err := d.accountToken(refreshContext, accountID)
+		record, err := d.accountRecord(refreshContext, accountID)
 		if err != nil {
 			return nil, err
 		}
+		tokens := record.Tokens
 		if tokens.RefreshToken == "" {
 			return nil, pan.ErrUnauthorized
 		}
-		next, err := d.client.RefreshToken(refreshContext, tokens.RefreshToken)
+		client, ok := d.providerClient(record.Provider)
+		if !ok {
+			return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
+		}
+		next, err := client.RefreshToken(refreshContext, tokens.RefreshToken)
 		if err != nil {
 			if errors.Is(err, pan.ErrUnauthorized) {
 				_ = d.removeAccount(refreshContext, accountID)
 			}
-			return nil, fmt.Errorf("refresh 115 credentials: %w", err)
+			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}
 		if err := d.updateAccountTokens(refreshContext, accountID, next); err != nil {
 			return nil, err
@@ -115,13 +132,23 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 }
 
 // readAccount discards read results from a replaced account/mount while keeping
-// token refresh independent of the authorization version.
+// token refresh independent of the authorization version. The initial source
+// check and token read share one account row; the check after the request still
+// detects a mount replaced while it was in flight.
 func readAccount[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
 	var zero T
-	if err := s.checkSource(ctx); err != nil {
+	if s.drive.accountAuthVersion(s.accountID) != s.authVersion {
+		return zero, ErrSourceChanged
+	}
+	record, err := s.drive.accountRecord(ctx, s.accountID)
+	if err != nil {
 		return zero, err
 	}
-	value, err := accountWithToken(ctx, s, request)
+	// Mount reports ok=false for a blank directory, so reject that here too.
+	if record.Directory.ID == "" || record.Directory.ID != s.source.Directory.ID {
+		return zero, ErrSourceChanged
+	}
+	value, err := useToken(ctx, s, record.Tokens, request)
 	if err != nil {
 		return zero, err
 	}
@@ -133,27 +160,33 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 
 func (s *accountSession) List(ctx context.Context, dirID string, offset int) (pan.FilePage, error) {
 	return readAccount(ctx, s, func(token string) (pan.FilePage, error) {
-		return s.drive.client.List(ctx, token, dirID, offset, 100)
+		return s.client.List(ctx, token, dirID, offset, 100)
 	})
 }
 
 func (s *accountSession) Info(ctx context.Context, fileID string) (pan.FileInfo, error) {
 	return readAccount(ctx, s, func(token string) (pan.FileInfo, error) {
-		return s.drive.client.Info(ctx, token, fileID)
+		return s.client.Info(ctx, token, fileID)
 	})
 }
 
 // RecycleFile holds the mount stable from the file check through local cleanup.
 // An expired token is refreshed outside that lock.
 func (s *accountSession) RecycleFile(ctx context.Context, fileID string, onRecycled func() error) error {
+	recycler, ok := s.client.(interface {
+		RecycleFile(context.Context, string, string, string) error
+	})
+	if !ok {
+		return domain.E(domain.KindInvalid, "当前网盘不支持移入回收站", nil)
+	}
 	_, err := accountWithToken(ctx, s, func(token string) (struct{}, error) {
 		return struct{}{}, s.WithSource(ctx, func() error {
-			info, err := s.drive.client.Info(ctx, token, fileID)
+			info, err := s.client.Info(ctx, token, fileID)
 			if err == nil {
 				if info.ID != fileID || info.IsDirectory || !WithinSource(info, s.source) {
 					return domain.E(domain.KindConflict, "视频已移出当前媒体目录，请刷新媒体库", nil)
 				}
-				err = s.drive.client.RecycleFile(ctx, token, fileID, info.ParentID)
+				err = recycler.RecycleFile(ctx, token, fileID, info.ParentID)
 			}
 			if err != nil && !errors.Is(err, pan.ErrNotFound) {
 				return err
@@ -167,19 +200,19 @@ func (s *accountSession) RecycleFile(ctx context.Context, fileID string, onRecyc
 
 func (s *accountSession) Read(ctx context.Context, pickCode string, limit int64) ([]byte, error) {
 	return readAccount(ctx, s, func(token string) ([]byte, error) {
-		return s.drive.client.ReadMetadata(ctx, token, pickCode, limit)
+		return s.client.ReadMetadata(ctx, token, pickCode, limit)
 	})
 }
 
 func (s *accountSession) PlayURL(ctx context.Context, pickCode, userAgent string) ([]pan.PlaySource, error) {
 	return readAccount(ctx, s, func(token string) ([]pan.PlaySource, error) {
-		return s.drive.client.PlayURL(ctx, token, pickCode, userAgent)
+		return s.client.PlayURL(ctx, token, pickCode, userAgent)
 	})
 }
 
 func (s *accountSession) DownloadURL(ctx context.Context, pickCode, userAgent string) (string, error) {
 	return readAccount(ctx, s, func(token string) (string, error) {
-		return s.drive.client.DownloadURL(ctx, token, pickCode, userAgent)
+		return s.client.DownloadURL(ctx, token, pickCode, userAgent)
 	})
 }
 
@@ -188,7 +221,7 @@ func (s *accountSession) AddOffline(ctx context.Context, magnet string) (string,
 		return "", err
 	}
 	return accountWithToken(ctx, s, func(token string) (string, error) {
-		return s.drive.client.AddOffline(ctx, token, magnet, s.source.Directory.ID)
+		return s.client.AddOffline(ctx, token, magnet, s.source.Directory.ID)
 	})
 }
 
@@ -197,7 +230,7 @@ func (s *accountSession) RemoveOffline(ctx context.Context, hash string) error {
 		return err
 	}
 	_, err := accountWithToken(ctx, s, func(token string) (struct{}, error) {
-		return struct{}{}, s.drive.client.RemoveOffline(ctx, token, hash)
+		return struct{}{}, s.client.RemoveOffline(ctx, token, hash)
 	})
 	if err != nil {
 		return err
@@ -209,9 +242,20 @@ func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.Offlin
 	if err := s.checkCredentials(ctx); err != nil {
 		return pan.OfflinePage{}, err
 	}
-	return accountWithToken(ctx, s, func(token string) (pan.OfflinePage, error) {
-		return s.drive.client.OfflineTasks(ctx, token, page)
+	result, err := accountWithToken(ctx, s, func(token string) (pan.OfflinePage, error) {
+		return s.client.OfflineTasks(ctx, token, page)
 	})
+	if err != nil {
+		return result, err
+	}
+	if s.provider == ProviderGuangya {
+		// Guangya's task list does not expose the target directory. All tasks
+		// observed through this session belong to the mounted source.
+		for i := range result.Tasks {
+			result.Tasks[i].DirectoryID = s.source.Directory.ID
+		}
+	}
+	return result, nil
 }
 
 func (s *accountSession) Commit(ctx context.Context, fn func(tx *ent.Tx) error) error {

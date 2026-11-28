@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -34,13 +35,71 @@ type localMedia struct {
 	rel, fileID                     string
 	fingerprint                     string
 	importIncomplete                bool
+	indexed                         bool
+	rewritten                       bool
+	linked                          bool // fileID was read from a Miyabi .strm URL
 	document                        *nfo.Movie
 	artwork                         mediaimage.Artwork
 }
 
+// identifyMedia derives the file identity; a Miyabi .strm names the file it plays.
+func identifyMedia(media *localMedia, cfg export.Config) error {
+	if domain.IsSTRM(media.name) {
+		fileID, rewritten, err := export.RewriteSTRMFile(media.path, cfg)
+		if err != nil {
+			return err
+		}
+		media.fileID, media.linked, media.rewritten = fileID, fileID != "", rewritten
+		if rewritten {
+			info, err := os.Stat(media.path)
+			if err != nil {
+				return err
+			}
+			media.size = info.Size()
+			media.fingerprint = localFingerprint(*media, info)
+		}
+	}
+	if media.fileID == "" {
+		media.fileID = localFileID(media.path)
+	}
+	return nil
+}
+
+// settledExports finds Miyabi's own exports of completed movies with cached
+// artwork. Importing them again only rewrites unchanged metadata and re-encodes
+// the exported JPEGs into new cache entries, which the next export writes back.
+func (s *LocalScanner) settledExports(ctx context.Context, batch []localMedia) (map[string]bool, error) {
+	if s.images == nil {
+		return nil, nil
+	}
+	var linked []string
+	for _, media := range batch {
+		if media.linked && !media.indexed {
+			linked = append(linked, media.fileID)
+		}
+	}
+	if len(linked) == 0 {
+		return nil, nil
+	}
+	records, err := s.db.File.Query().
+		Where(file.FileIDIn(linked...), file.HasMovieWith(movie.ScrapeStatusEQ(movie.ScrapeStatusDone))).
+		WithMovie().All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find completed exports: %w", err)
+	}
+	settled := make(map[string]bool, len(records))
+	for _, record := range records {
+		// Artwork outside the cache, or missing from it, is restored by the import.
+		if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err == nil && cached {
+			settled[record.FileID] = true
+		}
+	}
+	return settled, nil
+}
+
 // Prepare sidecars and artwork before taking SQLite's writer lock. Only one
 // bounded batch is prepared at a time; decoded images are not kept in memory.
-func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia, cfg export.Config) error {
+func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -81,49 +140,16 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia, cfg 
 			}
 		}
 	}
-	if domain.IsSTRM(media.name) {
-		info, err := os.Stat(media.path)
-		if err != nil {
-			return err
-		}
-		fileID, rewritten, err := export.RewriteSTRMFile(media.path, cfg)
-		if err != nil {
-			return err
-		}
-		media.fileID = fileID
-		if rewritten {
-			info, err = os.Stat(media.path)
-			if err != nil {
-				return err
-			}
-		}
-		media.size = info.Size()
-		media.fingerprint = localFingerprint(*media, info)
-	}
-	if media.fileID == "" {
-		media.fileID = localFileID(media.path)
-	}
 	return ctx.Err()
 }
 
 // The canonical absolute path distinguishes identical names in different libraries.
 func localFileID(path string) string {
 	hash := sha256.Sum256([]byte(path))
-	return "local-" + hex.EncodeToString(hash[:16])
+	return domain.LocalFileIDPrefix + hex.EncodeToString(hash[:16])
 }
 
 func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, fromExport bool, batch []localMedia, result *LocalScanResult) error {
-	if s.images != nil {
-		for _, media := range batch {
-			if media.posterPath != "" {
-				if err := s.images.LockArtwork(ctx); err != nil {
-					return err
-				}
-				defer s.images.UnlockArtwork()
-				break
-			}
-		}
-	}
 	if s.exports == nil || !fromExport {
 		return s.importBatch(ctx, rootDir, batch, result, export.Config{})
 	}
@@ -148,13 +174,36 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 	}
 	codes, fileIDs := make([]string, len(batch)), make([]string, len(batch))
 	for i := range batch {
-		if err := s.prepareMedia(ctx, &batch[i], cfg); err != nil {
-			return fmt.Errorf("prepare %s: %w", batch[i].path, err)
+		if err := identifyMedia(&batch[i], cfg); err != nil {
+			return err
 		}
 		codes[i], fileIDs[i] = batch[i].code, batch[i].fileID
 	}
+	settled, err := s.settledExports(ctx, batch)
+	if err != nil {
+		return err
+	}
+	if s.images != nil {
+		for _, media := range batch {
+			if media.posterPath != "" && (media.indexed || !settled[media.fileID]) {
+				if err := s.images.LockArtwork(ctx); err != nil {
+					return err
+				}
+				defer s.images.UnlockArtwork()
+				break
+			}
+		}
+	}
+	for i := range batch {
+		if !batch[i].indexed && settled[batch[i].fileID] {
+			continue
+		}
+		if err := s.prepareMedia(ctx, &batch[i]); err != nil {
+			return fmt.Errorf("prepare %s: %w", batch[i].path, err)
+		}
+	}
 	var added, nfoRead int
-	err := ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
+	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
 		records, err := tx.File.Query().Where(file.FileIDIn(fileIDs...)).All(ctx)
 		if err != nil {
 			return err
@@ -190,7 +239,10 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 				return err
 			}
 			existing := files[media.fileID]
-			if existing != nil && existing.AccountID == domain.LocalAccountID &&
+			// A .strm exported for a local file names that file's row; it must not
+			// move the row onto the .strm, or local playback reads the .strm instead.
+			referencesLocal := media.linked && strings.HasPrefix(media.fileID, domain.LocalFileIDPrefix)
+			if existing != nil && existing.AccountID == domain.LocalAccountID && !referencesLocal &&
 				(existing.Name != media.name || existing.Size != media.size || existing.Path != media.path) {
 				updated, err := tx.File.UpdateOneID(existing.ID).SetName(media.name).SetSize(media.size).SetPath(media.path).Save(ctx)
 				if err != nil {
@@ -203,9 +255,26 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 				remember(media, existing.ID)
 				continue
 			}
+			if media.rewritten {
+				directories[filepath.Dir(media.path)] = true
+			}
+			// Unchanged Miyabi output for a completed movie: its sidecars were not
+			// read and Emby already has the directory.
+			if !media.indexed && settled[media.fileID] && existing != nil && existing.MovieID != nil {
+				for _, subPath := range media.subPaths {
+					if err := indexLocalSubtitle(ctx, tx, *existing.MovieID, subPath); err != nil {
+						return err
+					}
+				}
+				remember(media, existing.ID)
+				continue
+			}
 			record := matcher.find(media.code)
 			if record == nil {
-				record, err = tx.Movie.Create().SetCode(media.code).Save(ctx)
+				// Create lazily so manual corrections and settled exports never
+				// produce a movie row; store the spelling indexMovies would pick
+				// when it indexes equivalent new codes together.
+				record, err = tx.Movie.Create().SetCode(preferredNewMovieCode(media.code, codes)).Save(ctx)
 				if err != nil {
 					return err
 				}

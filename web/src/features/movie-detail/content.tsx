@@ -3,7 +3,7 @@ import type { ComponentProps, ReactNode } from 'react'
 import { useRecordMovieView } from '@/api/browse-history'
 import { describeApiError, isJavDBLoginRequired } from '@/api/client'
 import { useDiscoverMagnets, useDiscoverMovie } from '@/api/discover'
-import { type LibraryMovieVideo, useLibraryMovie } from '@/api/library'
+import { useLibraryMovie, type LibraryMovieDetail as LibraryMovieDetailData } from '@/api/library'
 import { useMovieState } from '@/api/movie-states'
 import { ErrorState, InlineError } from '@/components/error-state'
 import type { MovieDetailTarget } from './dialog-context'
@@ -56,13 +56,7 @@ function LibraryMovieDetail({ movieId, onClose }: { movieId: number; onClose?: (
     >
       <LibrarySubtitles movieId={movieId} videos={detail.data.videos} onMovieRemoved={onClose} />
       <MovieComments javdbId={detail.data.javdb_id ?? ''} code={detail.data.code} />
-      {detail.data.javdb_id || detail.data.videos?.some(video => video.download_links?.length) ? (
-        <LibraryCatalogueExtras
-          movieId={detail.data.javdb_id ?? ''}
-          code={detail.data.code}
-          videos={detail.data.videos}
-        />
-      ) : null}
+      <LibraryCatalogueExtras movie={detail.data} />
     </CatalogueSections>
   )
 }
@@ -122,41 +116,27 @@ function CatalogueSections({
   )
 }
 
-// Catalogue extras remain available for linked films, but cannot block or
-// replace the saved library metadata when the catalogue is unavailable.
-function LibraryCatalogueExtras({
-  movieId,
-  code,
-  videos
-}: {
-  movieId: string
-  code: string
-  videos?: LibraryMovieVideo[]
-}) {
-  const magnets = useDiscoverMagnets(movieId, code)
+function LibraryCatalogueExtras({ movie }: { movie: LibraryMovieDetailData }) {
+  const javdbID =
+    movie.javdb_id ??
+    movie.sources?.find(source => source.provider === 'javdb' && source.id)?.id ??
+    ''
+  const movieID = movie.id || movie.code
+  const magnets = useDiscoverMagnets(movieID, movie.code, javdbID || undefined)
+  useRecordMovieView(movieID)
   return (
     <>
       <MovieMagnets
-        movieID={movieId}
-        javdbID={movieId}
-        code={code}
+        movieID={movieID}
+        javdbID={javdbID}
+        code={movie.code}
         query={magnets}
-        videos={videos}
+        videos={movie.videos}
       />
-      {movieId ? <LibraryRecommendations movieId={movieId} code={code} /> : null}
+      <MovieRecommendations title="TA（们）还出演过" movies={movie.actor_movies} />
+      <MovieRecommendations title="你可能也喜欢" movies={movie.related_movies} />
     </>
   )
-}
-
-function LibraryRecommendations({ movieId, code }: { movieId: string; code: string }) {
-  const detail = useDiscoverMovie(movieId, code)
-  useRecordMovieView(movieId)
-  return detail.data ? (
-    <>
-      <MovieRecommendations title="TA（们）还出演过" movies={detail.data.actor_movies} />
-      <MovieRecommendations title="你可能也喜欢" movies={detail.data.related_movies} />
-    </>
-  ) : null
 }
 
 function IdentifiedMovieDetail({ movieId, code }: { movieId: string; code?: string }) {

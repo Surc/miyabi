@@ -1,6 +1,6 @@
 {
   "name": "miyabi-web",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "private": true,
   "type": "module",
   "scripts": {
@@ -30,6 +30,7 @@
     "hls.js": "1.7.4",
     "lucide-react": "^1.52.0",
     "motion": "^14.14.0",
+    "qrcode.react": "^4.2.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "sonner": "^2.0.8",

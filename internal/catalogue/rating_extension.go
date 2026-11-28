@@ -37,7 +37,7 @@ func NewMovieExtrasWithRating(service *Service, reader ExternalRatingReader) *Mo
 
 func (r *ratingExtension) rating(ctx context.Context, code string) (domain.ExternalRating, error) {
 	code = codeid.Normalize(code)
-	return r.cache.get(ctx, libraryCacheKey(ctx, code), func(ctx context.Context) (domain.ExternalRating, error) {
+	return r.cache.getDefault(ctx, libraryCacheKey(ctx, code), func(ctx context.Context) (domain.ExternalRating, error) {
 		return r.reader.Rating(ctx, code)
 	})
 }

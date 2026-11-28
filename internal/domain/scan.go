@@ -16,10 +16,15 @@ type ScanPayload struct {
 	// MetadataOnly keeps local scans from auto-completing metadata from sources.
 	MetadataOnly bool `json:"metadata_only,omitempty"`
 	// Incremental limits metadata work to still-pending movies.
-	Incremental bool   `json:"incremental,omitempty"`
-	Checkpoint  string `json:"checkpoint,omitempty"`
+	Incremental bool `json:"incremental,omitempty"`
+	// BulkRescrape marks the parent workflow created by the bulk failed-movie retry.
+	BulkRescrape bool   `json:"bulk_rescrape,omitempty"`
+	Checkpoint   string `json:"checkpoint,omitempty"`
 	// ReusedTasks links this scan to work already owned by another scan.
 	ReusedTasks []int `json:"reused_tasks,omitempty"`
 	// ObsoleteCodes survives chunk commits until reassigned exports are cleaned.
 	ObsoleteCodes []string `json:"obsolete_codes,omitempty"`
+	// ExportedCodes names exports reconciliation rewrote. It survives a failed
+	// commit, whose retry finds the files complete, until Emby is notified.
+	ExportedCodes []string `json:"exported_codes,omitempty"`
 }
