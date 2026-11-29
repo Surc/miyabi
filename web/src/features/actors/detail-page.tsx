@@ -128,9 +128,6 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-4xl font-bold">{actor.name}</h1>
-            {actor.name_zht ? (
-              <span className="text-lg text-muted-foreground">{actor.name_zht}</span>
-            ) : null}
             {actor.enriching ? <Badge variant="secondary">后台补全中</Badge> : null}
             <FollowButton actorKey={actor.key} />
           </div>
@@ -163,23 +160,6 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
       </div>
 
       <ActorStats actor={actor} />
-
-      {actor.hobby || actor.skill ? (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-          {actor.hobby ? (
-            <>
-              <dt className="text-muted-foreground">爱好</dt>
-              <dd>{actor.hobby}</dd>
-            </>
-          ) : null}
-          {actor.skill ? (
-            <>
-              <dt className="text-muted-foreground">特长</dt>
-              <dd>{actor.skill}</dd>
-            </>
-          ) : null}
-        </dl>
-      ) : null}
 
       {actor.summary ? (
         <p className="text-sm leading-6 whitespace-pre-line text-muted-foreground">

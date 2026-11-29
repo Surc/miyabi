@@ -51,7 +51,6 @@ test('saved library metadata renders without a JavDB identity or lookup', () => 
           provider: 'fanza',
           id: 'actor',
           name: 'Saved actor',
-          name_zht: '',
           gender: 'female',
           avatar: ''
         }

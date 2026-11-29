@@ -29,7 +29,6 @@ export type Actor = {
   provider?: string
   id: string
   name: string
-  name_zht: string
   gender: string
   avatar: string
 }
