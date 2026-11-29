@@ -85,6 +85,27 @@ test('waiting polls advance to scanned and authorized using the real endpoint', 
   assert.equal(fetch.mock.calls.length, 3)
 })
 
+test('rate-limited verification waits and resumes on the same login session', async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ state: 'scanned' }))
+    .mockResolvedValueOnce(Response.json({ state: 'rate_limited', retry_after_seconds: 60 }))
+    .mockResolvedValueOnce(Response.json({ state: 'authorized', account_id: '100' }))
+  vi.stubGlobal('fetch', fetch)
+  const { observer } = observeLogin('confirmed')
+  await vi.advanceTimersByTimeAsync(1500)
+  assert.equal(observer.getCurrentResult().data?.state, 'rate_limited')
+  assert.equal(observer.getCurrentResult().isError, false)
+  await vi.advanceTimersByTimeAsync(59_999)
+  assert.equal(fetch.mock.calls.length, 2)
+  await vi.advanceTimersByTimeAsync(1)
+  assert.equal(observer.getCurrentResult().data?.account_id, '100')
+  assert.equal(fetch.mock.calls.length, 3)
+  assert.ok(fetch.mock.calls.every(([url]) => url === '/api/pan/login/confirmed'))
+  await vi.advanceTimersByTimeAsync(60_000)
+  assert.equal(fetch.mock.calls.length, 3)
+})
+
 test('an empty session ID never starts a login request', async () => {
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)

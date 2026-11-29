@@ -49,10 +49,16 @@ type PanFilePage = {
 
 export type PanLoginSession = {
   id: string
-  qr_code: string
+  qr_code?: string
 }
 
-export type PanLoginState = 'waiting' | 'scanned' | 'authorized' | 'expired' | 'canceled'
+export type PanLoginState =
+  | 'waiting'
+  | 'scanned'
+  | 'rate_limited'
+  | 'authorized'
+  | 'expired'
+  | 'canceled'
 
 export type GuangyaLoginSession = {
   id: string
@@ -69,6 +75,7 @@ export function useBeginGuangyaLogin() {
 type PanLoginStatus = {
   state: PanLoginState
   account_id?: string
+  retry_after_seconds?: number
 }
 
 export const panKeys = {
@@ -110,9 +117,14 @@ export function panLoginOptions(id: string) {
     staleTime: 0,
     gcTime: 0,
     refetchOnReconnect: false,
+    refetchOnWindowFocus: query => query.state.data?.state === 'rate_limited',
     refetchInterval: query => {
       if (query.state.status === 'error') return false
-      const state = query.state.data?.state
+      const result = query.state.data
+      if (result?.state === 'rate_limited') {
+        return (result.retry_after_seconds ?? 60) * 1000
+      }
+      const state = result?.state
       return !state || state === 'waiting' || state === 'scanned' ? loginPollInterval : false
     }
   })

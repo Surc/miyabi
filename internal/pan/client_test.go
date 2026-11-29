@@ -18,22 +18,33 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func TestAccountPreservesAuthorizationErrorWithArrayData(t *testing.T) {
-	client := New()
-	t.Cleanup(client.Close)
-	client.http.SetTransport(offlineRoundTrip(func(request *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"state":false,"message":"access_token 格式错误","code":40140123,"data":[]}`)),
-			Request:    request,
-		}, nil
-	}))
+func TestAccountPreservesAPIErrorsWithArrayData(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		code       int
+		want       error
+	}{
+		{"unauthorized", `{"state":false,"message":"access_token 格式错误","code":40140123,"data":[]}`, 40140123, ErrUnauthorized},
+		{"rate limited", `{"state":false,"message":"已达到当前访问上限，请稍后再试","code":770004,"data":[]}`, 770004, ErrRateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := New()
+			t.Cleanup(client.Close)
+			client.http.SetTransport(offlineRoundTrip(func(request *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Request:    request,
+				}, nil
+			}))
 
-	_, err := client.Account(t.Context(), "invalid-token")
-	var upstream *apiError
-	if !errors.Is(err, ErrUnauthorized) || !errors.As(err, &upstream) || upstream.Code != 40140123 {
-		t.Fatalf("expected 115 authorization error 40140123, got %v", err)
+			_, err := client.Account(t.Context(), "fixture-token")
+			var upstream *apiError
+			if !errors.Is(err, tc.want) || !errors.As(err, &upstream) || upstream.Code != tc.code {
+				t.Fatalf("expected 115 error %d, got %v", tc.code, err)
+			}
+		})
 	}
 }
 

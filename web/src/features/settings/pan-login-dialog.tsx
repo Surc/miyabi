@@ -59,7 +59,7 @@ export function PanLoginDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>登录 115 网盘</DialogTitle>
-          <DialogDescription>请使用 115 手机客户端扫码，并在手机上确认登录。</DialogDescription>
+          <DialogDescription>手机确认授权后，Miyabi 会校验 115 账号。</DialogDescription>
         </DialogHeader>
         {/* Keep the login content mounted through DialogContent's exit animation. */}
         <LoginContent
@@ -89,15 +89,14 @@ function LoginContent({
 }) {
   const status = usePanLoginStatus(session?.id ?? '')
   const state = status.data?.state
+  const rateLimited = state === 'rate_limited'
   // A failing poll retries on its own budget before it reports an error, so an
   // error is a run of failures long enough to mean the backend is unreachable.
   // Until then the last answer stays on screen and the retries only show as such.
   const exhausted = status.isError
   const retrying = !exhausted && status.failureCount > 0
   const deadCode = failed || state === 'expired' || state === 'canceled'
-  // A failing poll keeps the QR code on screen: it is the one the user is aiming
-  // at, and it may still be live once the connection recovers.
-  const showQR = session !== undefined && !deadCode
+  const qrCode = !deadCode && !rateLimited ? session?.qr_code : undefined
   const needsRetry = exhausted || deadCode
   const refreshedSessionId = useRef<string | null>(null)
   // onAuthorized changes identity on every parent render; calling it again on
@@ -120,11 +119,15 @@ function LoginContent({
     onRetry()
   }, [state, session?.id, onRetry])
 
-  let message = '等待扫码'
+  let message = '请使用 115 手机客户端扫码'
   if (pending) {
     message = '正在获取二维码…'
   } else if (failed) {
     message = '二维码获取失败，请检查后端服务和网络后重试。'
+  } else if (rateLimited) {
+    message = exhausted
+      ? '暂时无法继续校验，仍可重试本次授权。'
+      : '115 接口限流，已保留本次授权，将自动重试校验。'
   } else if (exhausted) {
     message = '登录未完成，请重新获取二维码。'
   } else if (state === 'expired') {
@@ -144,9 +147,11 @@ function LoginContent({
       <div className="flex aspect-square w-full max-w-64 items-center justify-center overflow-hidden rounded-2xl border bg-muted">
         {pending ? (
           <Spinner className="size-8 text-muted-foreground" />
-        ) : showQR ? (
+        ) : rateLimited ? (
+          <CheckCircle2Icon className="size-12 text-success" />
+        ) : qrCode ? (
           <img
-            src={session.qr_code}
+            src={qrCode}
             width={256}
             height={256}
             alt="登录二维码"
@@ -161,9 +166,13 @@ function LoginContent({
         {message}
       </p>
       {needsRetry && !pending ? (
-        <Button type="button" variant="outline" onClick={onRetry}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={rateLimited ? () => void status.refetch() : onRetry}
+        >
           <RefreshCwIcon className="size-4" />
-          重新获取二维码
+          {rateLimited ? '重试校验' : '重新获取二维码'}
         </Button>
       ) : null}
     </div>

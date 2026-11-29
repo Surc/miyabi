@@ -11,6 +11,7 @@ var (
 	ErrUnauthorized         = domain.E(domain.KindUnauthorized, "pan authorization required", nil)
 	ErrNotFound             = domain.E(domain.KindNotFound, "115 file not found", nil)
 	ErrOfflineExists        = domain.E(domain.KindConflict, "115 offline task already exists", nil)
+	ErrRateLimited          = errors.New("115 access limit reached")
 	ErrTranscodeUnavailable = errors.New("transcoded playback sources unavailable")
 	ErrDownloadUnavailable  = errors.New("direct download URL unavailable")
 )
@@ -47,6 +48,9 @@ func (err *apiError) Is(target error) bool {
 	}
 	if target == ErrOfflineExists {
 		return err.Code == 10008
+	}
+	if target == ErrRateLimited {
+		return err.Code == 770004
 	}
 	if target != ErrUnauthorized {
 		return false

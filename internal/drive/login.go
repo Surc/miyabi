@@ -13,7 +13,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const loginLifetime = 10 * time.Minute
+const (
+	loginLifetime                         = 10 * time.Minute
+	loginVerificationDelay                = time.Minute
+	loginRateLimited       pan.LoginState = "rate_limited"
+)
 
 var loginPollWindow = 30 * time.Second
 
@@ -28,22 +32,25 @@ type qrLogin struct {
 // LoginSession represents an active QR code login attempt.
 type LoginSession struct {
 	ID     string `json:"id"`
-	QRCode string `json:"qr_code"`
+	QRCode string `json:"qr_code,omitempty"`
 }
 
 // LoginStatus represents the current state of a QR login session.
 type LoginStatus struct {
-	State     pan.LoginState `json:"state"`
-	AccountID string         `json:"account_id,omitempty"`
+	State             pan.LoginState `json:"state"`
+	AccountID         string         `json:"account_id,omitempty"`
+	RetryAfterSeconds int64          `json:"retry_after_seconds,omitempty"`
 }
 
 type loginSession struct {
 	id        string
 	accountID string
 	login     *pan.Login
+	tokens    pan.Tokens
 	state     pan.LoginState
 	err       error
 	startedAt time.Time
+	retryAt   time.Time
 	work      singleflight.Group
 }
 
@@ -66,7 +73,12 @@ func (l *qrLogin) begin(ctx context.Context) (LoginSession, error) {
 		d.commit.Unlock()
 		return LoginSession{}, context.Canceled
 	}
-	session := &loginSession{id: uuid.NewString(), state: pan.LoginWaiting, startedAt: time.Now()}
+	if session := l.session; session != nil && session.state == loginRateLimited && session.err == nil {
+		d.mu.Unlock()
+		d.commit.Unlock()
+		return LoginSession{ID: session.id}, nil
+	}
+	session := &loginSession{id: uuid.NewString(), state: pan.LoginWaiting, startedAt: d.now()}
 	l.session = session
 	d.mu.Unlock()
 	d.commit.Unlock()
@@ -125,16 +137,25 @@ func (l *qrLogin) poll(ctx context.Context, session *loginSession) (LoginStatus,
 		d.mu.Unlock()
 		return LoginStatus{State: pan.LoginExpired}, nil
 	}
-	if session.err != nil || session.state != pan.LoginWaiting && session.state != pan.LoginScanned {
-		state, err := session.state, session.err
+	if session.err != nil || session.state != pan.LoginWaiting && session.state != pan.LoginScanned && session.state != loginRateLimited {
+		status, err := LoginStatus{State: session.state, AccountID: session.accountID}, session.err
 		d.mu.Unlock()
-		return LoginStatus{State: state}, err
+		return status, err
 	}
-	if time.Since(session.startedAt) > loginLifetime {
+	now := d.now()
+	if session.login != nil && now.Sub(session.startedAt) > loginLifetime {
 		session.state = pan.LoginExpired
 		session.login = nil
 		d.mu.Unlock()
 		return LoginStatus{State: pan.LoginExpired}, nil
+	}
+	if session.state == loginRateLimited {
+		delay := session.retryAt.Sub(now)
+		d.mu.Unlock()
+		if delay > 0 {
+			return rateLimitedLoginStatus(delay), nil
+		}
+		return l.complete(ctx, session)
 	}
 	login := session.login
 	d.mu.Unlock()
@@ -150,16 +171,12 @@ func (l *qrLogin) poll(ctx context.Context, session *loginSession) (LoginStatus,
 		state, err = pan.LoginWaiting, nil
 	}
 	if state == pan.LoginAuthorized {
-		err = l.complete(ctx, session, login)
+		return l.complete(ctx, session)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if l.session != session {
 		return LoginStatus{State: pan.LoginExpired}, nil
-	}
-	if err != nil {
-		session.err = err
-		return LoginStatus{}, err
 	}
 	if state == pan.LoginWaiting && session.state == pan.LoginScanned {
 		state = pan.LoginScanned
@@ -168,26 +185,70 @@ func (l *qrLogin) poll(ctx context.Context, session *loginSession) (LoginStatus,
 	if state != pan.LoginWaiting && state != pan.LoginScanned {
 		session.login = nil
 	}
-	status := LoginStatus{State: state}
-	if state == pan.LoginAuthorized {
-		status.AccountID = session.accountID
-	}
-	return status, nil
+	return LoginStatus{State: state}, nil
 }
 
-func (l *qrLogin) complete(ctx context.Context, session *loginSession, login *pan.Login) error {
+func rateLimitedLoginStatus(delay time.Duration) LoginStatus {
+	return LoginStatus{State: loginRateLimited, RetryAfterSeconds: int64((delay-1)/time.Second) + 1}
+}
+
+func (l *qrLogin) complete(ctx context.Context, session *loginSession) (LoginStatus, error) {
 	d := l.drive
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamTimeout)
 	defer cancel()
+	if err := d.commit.Lock(ctx); err != nil {
+		return LoginStatus{}, err
+	}
+	defer d.commit.Unlock()
 	d.mu.Lock()
-	current := l.session == session
+	if l.session != session {
+		d.mu.Unlock()
+		return LoginStatus{State: pan.LoginExpired}, nil
+	}
+	login, tokens := session.login, session.tokens
 	d.mu.Unlock()
-	if !current {
-		return nil
+
+	var err error
+	if login != nil {
+		tokens, err = d.client.ExchangeToken(ctx, login)
+		if err != nil {
+			err = fmt.Errorf("complete 115 login: %w", err)
+		} else {
+			login = nil
+		}
+	} else if !tokens.ExpiresAt.IsZero() && !d.now().Before(tokens.ExpiresAt) {
+		var refreshed pan.Tokens
+		refreshed, err = d.client.RefreshToken(ctx, tokens.RefreshToken)
+		if err != nil {
+			err = fmt.Errorf("refresh 115 login credentials: %w", err)
+		} else {
+			tokens = refreshed
+		}
 	}
-	tokens, err := d.client.ExchangeToken(ctx, login)
+
+	var accountID string
+	if err == nil {
+		accountID, err = d.acceptLogin(ctx, tokens)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	retryAfter, retryable := domain.RetryDelay(err)
+	if errors.Is(err, pan.ErrRateLimited) || session.state == loginRateLimited && retryable {
+		delay := max(loginVerificationDelay, retryAfter)
+		session.state = loginRateLimited
+		session.login, session.tokens = login, tokens
+		session.retryAt = d.now().Add(delay)
+		return rateLimitedLoginStatus(delay), nil
+	}
+	session.login, session.tokens = nil, pan.Tokens{}
 	if err != nil {
-		return fmt.Errorf("complete 115 login: %w", err)
+		if session.state == loginRateLimited && errors.Is(err, pan.ErrUnauthorized) {
+			session.state = pan.LoginExpired
+			return LoginStatus{State: pan.LoginExpired}, nil
+		}
+		session.err = err
+		return LoginStatus{}, err
 	}
-	return d.acceptLogin(ctx, session, tokens)
+	session.state, session.accountID = pan.LoginAuthorized, accountID
+	return LoginStatus{State: session.state, AccountID: accountID}, nil
 }
