@@ -76,7 +76,7 @@ function JavLibraryVerification({
       <DialogTrigger
         render={
           <Button
-            size="icon-xs"
+            size="icon-sm"
             variant="ghost"
             aria-label="打开 JavLibrary 验证引导"
             title="打开 JavLibrary 验证引导"
@@ -145,7 +145,7 @@ export function JavDBRating({
               : '暂无评分'}
         {query.isError ? (
           <Button
-            size="icon-xs"
+            size="icon-sm"
             variant="ghost"
             aria-label="重试 JavDB 评分"
             title="重试 JavDB 评分"
@@ -184,7 +184,7 @@ export function JavLibraryRating({ code }: { code: string }) {
         <JavLibraryVerification problem={problem} onRetry={refetch} retryOnFocus />
         {isError && !problem ? (
           <Button
-            size="icon-xs"
+            size="icon-sm"
             variant="ghost"
             aria-label="重试评分"
             title="重试评分"

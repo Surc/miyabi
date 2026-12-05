@@ -75,7 +75,7 @@ export function JavDBSessionSection() {
           <Button
             type="button"
             variant="outline"
-            size="xs"
+            size="sm"
             disabled={pending !== null || session.isFetching}
             onClick={() =>
               void updateSession('check', () => apiPost<JavDBSession>(`${path}/check`))
