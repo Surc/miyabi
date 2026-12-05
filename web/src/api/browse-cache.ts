@@ -149,7 +149,8 @@ export async function readCachedRating(
 export function useBrowseRating(
   id: string,
   source: 'javdb' | 'javlibrary',
-  refetchOnMount: true | 'always' = true
+  refetchOnMount: true | 'always' = true,
+  code?: string
 ) {
   const client = useQueryClient()
   const settings = useBrowseSettings()
@@ -159,6 +160,7 @@ export function useBrowseRating(
     enabled: false
   })
   const movie = detail.data
+  const byCode = source === 'javlibrary' && code
   const knownRating: Cached<ExternalRating> | undefined =
     source === 'javdb' && movie && movie.rating > 0
       ? {
@@ -186,8 +188,10 @@ export function useBrowseRating(
         : result,
     queryFn: ({ signal }) =>
       readCachedRating(
-        `${base}/movies/${encodeURIComponent(id)}/ratings/${source}`,
-        {},
+        byCode
+          ? `${base}/ratings/javlibrary`
+          : `${base}/movies/${encodeURIComponent(id)}/ratings/${source}`,
+        byCode ? { code: byCode.trim().toUpperCase() } : {},
         signal,
         result => client.setQueryData(key, result),
         source === 'javlibrary'
@@ -195,6 +199,20 @@ export function useBrowseRating(
     staleTime: 60_000,
     refetchOnMount,
     refetchInterval: Math.min((settings.data?.rating_hours ?? 12) * 3_600_000, 300_000),
+    retry: false
+  })
+}
+
+export function useCachedJavDBRating(id: string) {
+  return useQuery({
+    queryKey: [...browseKeys.all, 'cached-rating', 'javdb', id],
+    queryFn: ({ signal }) =>
+      apiGet<Cached<ExternalRating> | null>(
+        `${base}/movies/${encodeURIComponent(id)}/ratings/javdb`,
+        { cached_only: 1 },
+        signal
+      ),
+    staleTime: 60_000,
     retry: false
   })
 }

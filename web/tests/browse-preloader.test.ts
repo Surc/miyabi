@@ -3,6 +3,7 @@ import { BrowsePreloader } from '@/features/discover/extensions/preloader'
 import { RequestSlots } from '@/features/discover/extensions/request-slots'
 import type { DiscoverMovie, DiscoverMovieDetail } from '@/api/discover'
 import type { Cached, ResourceSnapshot } from '@/api/browse-cache'
+import { ApiError } from '@/api/client'
 
 function movie(id: number): DiscoverMovie {
   return {
@@ -79,7 +80,7 @@ test('configurable targets refill only when entering the next display batch', as
   expect(loader.getSnapshot().ready).toBe(80)
 })
 
-test('preloading keeps subtitle localization tags from list and detail metadata', async () => {
+test('the subtitle filter keeps localization tags from listed and confirmed metadata', async () => {
   const tag = { id: 'subtitle', name: '字幕汉化', name_zht: '字幕漢化', category_id: '' }
   const otherTag = { ...tag, id: 'other', name: '其他', name_zht: '' }
   const loader = new BrowsePreloader(
@@ -87,12 +88,12 @@ test('preloading keeps subtitle localization tags from list and detail metadata'
       page: async page =>
         page === 1 ? [{ ...movie(1), tags: [otherTag, tag] }, movie(2), movie(3)] : [],
       resources: async id => {
-        const result = resources(id, false)
+        const result = resources(id)
         result.data.movie.tags = id === '2' ? [otherTag, tag] : [otherTag]
         return result
       }
     },
-    false
+    true
   )
   await loader.start()
   expect(loader.getSnapshot().rows.map(row => row.movie.tags)).toEqual([[tag], [tag], []])
@@ -146,61 +147,43 @@ test('partial, stale and failed resources stay retryable without advancing or lo
     expect(new Set(loader.getSnapshot().rows.map(row => row.movie.id)).size).toBe(20)
   }
 })
-test('a failed resource does not hide page three or later batches of the ordinary list', async () => {
+test('ordinary list batches never fetch details or magnets', async () => {
   const read: number[] = []
-  let failed = true
   const loader = new BrowsePreloader(
     {
       page: async page => {
         read.push(page)
         return Array.from({ length: 20 }, (_, i) => movie((page - 1) * 20 + i + 1))
       },
-      resources: async id => {
-        if (id === '25' && failed) throw new Error('resource unavailable')
-        return resources(id)
+      resources: async () => {
+        throw new Error('ordinary lists must not read resources')
       }
     },
     false
   )
   await loader.start()
   expect(read).toEqual([1, 2, 3, 4, 5, 6])
-  expect(loader.getSnapshot()).toMatchObject({ phase: 'error', ready: 119, exhausted: false })
+  expect(loader.getSnapshot()).toMatchObject({ phase: 'complete', ready: 120, exhausted: false })
   expect(loader.getSnapshot().rows.slice(40, 60)).toHaveLength(20)
   loader.setTarget(7, 6)
   await loader.start()
   expect(read).toEqual(Array.from({ length: 12 }, (_, i) => i + 1))
-  expect(loader.getSnapshot().rows).toHaveLength(240)
-  failed = false
-  await loader.resume()
   expect(loader.getSnapshot()).toMatchObject({ phase: 'complete', ready: 240 })
+  expect(loader.getSnapshot().rows.every(row => row.resources === undefined)).toBe(true)
 })
 
-test('ordinary list pages are visible while the first resource requests are still pending', async () => {
-  let release!: () => void
-  let started!: () => void
-  const waiting = new Promise<void>(resolve => {
-    release = resolve
-  })
-  const resourceStarted = new Promise<void>(resolve => {
-    started = resolve
-  })
+test('a login-required search is marked for a separate manual request', async () => {
   const loader = new BrowsePreloader(
     {
-      page: async page => Array.from({ length: 20 }, (_, i) => movie((page - 1) * 20 + i + 1)),
-      resources: async id => {
-        started()
-        await waiting
-        return resources(id)
-      }
+      page: async () => {
+        throw new ApiError('JavDB 要求登录', 502, 'JAVDB_LOGIN_REQUIRED')
+      },
+      resources: async id => resources(id)
     },
     false
   )
-  const running = loader.start()
-  await resourceStarted
-  expect(loader.getSnapshot()).toMatchObject({ phase: 'loading', ready: 0 })
-  expect(loader.getSnapshot().rows).toHaveLength(120)
-  release()
-  await running
+  await loader.start()
+  expect(loader.getSnapshot()).toMatchObject({ phase: 'error', ready: 0, loginRequired: true })
 })
 
 test('a repeated upstream page reports pagination failure rather than looping forever', async () => {
@@ -238,8 +221,7 @@ test('pause cancels active work and changing the target does not silently resume
   let waiting = true
   const loader = new BrowsePreloader(
     {
-      page: async () => Array.from({ length: 20 }, (_, i) => movie(i + 1)),
-      resources: async (id, signal) => {
+      page: async (_page, signal) => {
         if (waiting)
           await new Promise<void>((_, reject) =>
             signal.addEventListener(
@@ -248,8 +230,9 @@ test('pause cancels active work and changing the target does not silently resume
               { once: true }
             )
           )
-        return resources(id)
-      }
+        return Array.from({ length: 20 }, (_, i) => movie(i + 1))
+      },
+      resources: async id => resources(id)
     },
     false
   )
@@ -330,7 +313,7 @@ test('expired resources keep last-known rows but must be revalidated before coun
         return result
       }
     },
-    false
+    true
   )
   loader.setTarget(1, 1)
   await loader.start()

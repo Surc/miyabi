@@ -14,6 +14,11 @@ import (
 
 var webSearchBoxRe = regexp.MustCompile(`(?is)<a href="/v/([A-Za-z0-9]+)"[^>]*class="box".*?<div class="video-title"><strong>([^<]*)</strong>`)
 
+var (
+	ErrMovieNotFound  = errors.New("JavDB movie not found")
+	ErrAmbiguousMovie = errors.New("JavDB movie is ambiguous")
+)
+
 type webSearchResult struct {
 	id   string
 	code string
@@ -34,8 +39,7 @@ func parseWebSearch(body string) []webSearchResult {
 	return results
 }
 
-// ResolveMovieID uses the signed search with a session, and the public search
-// page for anonymous scraping.
+// ResolveMovieID searches by number without using an account session.
 func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, error) {
 	layers := codeid.Layers(number)
 	if len(layers) == 0 {
@@ -47,16 +51,11 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 	for level, candidates := range layers {
 		for _, candidate := range candidates {
 			for _, query := range codeid.Queries(candidate) {
-				if id, err := matchWebResults(results, []string{candidate}, false); err != nil {
-					return "", err
-				} else if id != "" {
-					return id, nil
-				}
 				if queried[query] {
 					continue
 				}
 				queried[query] = true
-				if c.HasSession() || c.fingerprint == nil {
+				if c.fingerprint == nil {
 					movies, err := c.Search(ctx, query, domain.SearchOptions{Zone: domain.ZoneAll, Page: 1, Limit: 100})
 					if err != nil {
 						return "", err
@@ -82,7 +81,7 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 			}
 		}
 	}
-	return "", fmt.Errorf("catalogue number %s was not found on JavDB", layers[0][0])
+	return "", fmt.Errorf("%w for catalogue number %s", ErrMovieNotFound, layers[0][0])
 }
 
 func matchWebResults(results []webSearchResult, candidates []string, equivalent bool) (string, error) {
@@ -109,7 +108,7 @@ func matchWebResults(results []webSearchResult, candidates []string, equivalent 
 		if equivalent {
 			kind = "format-equivalent"
 		}
-		return "", fmt.Errorf("catalogue number %s has multiple %s JavDB matches", candidates[0], kind)
+		return "", fmt.Errorf("%w: catalogue number %s has multiple %s matches", ErrAmbiguousMovie, candidates[0], kind)
 	}
 	return matched, nil
 }

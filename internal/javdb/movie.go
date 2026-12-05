@@ -23,7 +23,7 @@ func (c *Client) MovieDetail(ctx context.Context, movieID string) (domain.MovieD
 	}
 
 	var data wireMovieData
-	if c.webFallback.Load() && !c.HasSession() && ValidMovieID(movieID) {
+	if c.webFallback.Load() && ValidMovieID(movieID) {
 		return c.movieDetailFromWeb(ctx, movieID, ErrLoginRequired)
 	}
 	if err := c.getJSON(
@@ -33,7 +33,7 @@ func (c *Client) MovieDetail(ctx context.Context, movieID string) (domain.MovieD
 		&data,
 	); err != nil {
 		if ctx.Err() == nil && requiresWebFallback(err) && ValidMovieID(movieID) {
-			if !c.HasSession() && c.fingerprint != nil {
+			if c.fingerprint != nil {
 				c.webFallback.Store(true)
 			}
 			return c.movieDetailFromWeb(ctx, movieID, err)

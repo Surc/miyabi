@@ -12,13 +12,23 @@ import (
 
 // Search searches JavDB's movie catalogue.
 func (c *Client) Search(ctx context.Context, keyword string, options domain.SearchOptions) ([]domain.Movie, error) {
+	return searchMovies(ctx, keyword, options, c.getJSON)
+}
+
+func (c *Client) SearchWithSession(ctx context.Context, keyword string, options domain.SearchOptions) ([]domain.Movie, error) {
+	return searchMovies(ctx, keyword, options, c.getSessionJSON)
+}
+
+func searchMovies(ctx context.Context, keyword string, options domain.SearchOptions,
+	getJSON func(context.Context, string, url.Values, any) error,
+) ([]domain.Movie, error) {
 	params, err := buildSearchParams(keyword, options)
 	if err != nil {
 		return nil, err
 	}
 
 	var data wireMoviesData
-	if err := c.getJSON(ctx, "/api/v2/search", params, &data); err != nil {
+	if err := getJSON(ctx, "/api/v2/search", params, &data); err != nil {
 		return nil, err
 	}
 	return moviesFromWire(ctx, data.Movies)

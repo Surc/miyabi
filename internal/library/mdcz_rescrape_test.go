@@ -14,11 +14,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ppxb/miyabi/internal/catalogue"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/task"
 	"github.com/ppxb/miyabi/internal/export"
+	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/mdcz"
@@ -31,13 +31,8 @@ import (
 
 type ambiguousABF027Catalogue struct{ providers.JavDBCatalogue }
 
-func (ambiguousABF027Catalogue) HasJavDBSession() bool { return true }
-
-func (ambiguousABF027Catalogue) Search(context.Context, string, domain.SearchOptions) ([]catalogue.Movie, error) {
-	return []catalogue.Movie{
-		{Movie: domain.Movie{ID: "45yav", Code: "ABF-027", ReleaseDate: "2011-12-02"}},
-		{Movie: domain.Movie{ID: "g0dk4G", Code: "ABF-027", ReleaseDate: "2023-09-14"}},
-	}, nil
+func (ambiguousABF027Catalogue) ResolveMovieID(context.Context, string) (string, error) {
+	return "", javdb.ErrAmbiguousMovie
 }
 
 type selectedABF027Catalogue struct {

@@ -22,7 +22,7 @@ func (c *Client) MovieED2K(ctx context.Context, movieID string) ([]domain.ED2KRe
 	}
 	body, err := fetchWebMovieHTML(ctx, c.fingerprint, movieID)
 	if err != nil {
-		c.deferWebRateLimit(err)
+		c.deferRateLimit(err)
 		return nil, err
 	}
 	return parseWebED2K(body, movieID)

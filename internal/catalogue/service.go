@@ -102,7 +102,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	client.SetSessionToken(string(token))
+	client.SetSessionToken(string(token), javdb.SessionUnverified)
 
 	// Wire the real JavDB client as an opportunistic magnet source. It only
 	// queries when a movie's JavDB id is known and skips silently otherwise.
@@ -216,16 +216,15 @@ func (service *Service) Search(ctx context.Context, keyword string, options doma
 	if err != nil {
 		return nil, fmt.Errorf("search JavDB: %w", err)
 	}
+	return projectSearchMovies(ctx, movies), nil
+}
+
+func projectSearchMovies(ctx context.Context, movies []domain.Movie) []Movie {
 	projected := projectMovies(ctx, movies)
 	for i := range projected {
 		projected[i].ID = movies[i].ID
 	}
-	return projected, nil
-}
-
-func (service *Service) HasJavDBSession() bool {
-	client, ok := service.javdb.(interface{ HasSession() bool })
-	return ok && client.HasSession()
+	return projected
 }
 
 func (service *Service) Browse(

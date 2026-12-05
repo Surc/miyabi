@@ -70,6 +70,9 @@ func (e *APIError) Error() string {
 func (e *APIError) DomainKind() domain.Kind { return domain.KindUpstream }
 
 func (e *APIError) Is(target error) bool {
+	if target == ErrAccountDisabled {
+		return e.Action == "AccountDisabled" || disabledMessage(e.Message)
+	}
 	if target != ErrLoginRequired {
 		return false
 	}
@@ -81,6 +84,9 @@ func (e *APIError) Is(target error) bool {
 }
 
 func (e *APIError) PublicMessage() string {
+	if e.Is(ErrAccountDisabled) {
+		return "JavDB 账号已被禁用"
+	}
 	if e.Is(ErrLoginRequired) {
 		return loginRequiredMessage
 	}

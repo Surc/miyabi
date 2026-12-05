@@ -2,18 +2,18 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
-	"github.com/ppxb/miyabi/internal/catalogue"
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/metadata"
 )
 
 // The catalogue owns its clients and cache; this adapter does not close them.
 type JavDBCatalogue interface {
-	Search(context.Context, string, domain.SearchOptions) ([]catalogue.Movie, error)
 	CatalogueDetail(context.Context, string) (domain.MovieDetail, error)
 	RefreshCatalogueDetail(context.Context, string) (domain.MovieDetail, error)
 	ResolveMovieID(context.Context, string) (string, error)
@@ -32,50 +32,17 @@ func (s *JavDB) Media(ctx context.Context, url string) (domain.Media, error) {
 func (s *JavDB) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
 	id := ref.JavDBID
-	session, hasSessionStatus := s.catalogue.(interface{ HasJavDBSession() bool })
-	if id == "" && (!hasSessionStatus || !session.HasJavDBSession()) {
+	if id == "" {
 		var err error
 		id, err = s.catalogue.ResolveMovieID(ctx, code)
+		if errors.Is(err, javdb.ErrMovieNotFound) {
+			return domain.MovieMetadata{}, metadata.ErrNotFound
+		}
+		if errors.Is(err, javdb.ErrAmbiguousMovie) {
+			return domain.MovieMetadata{}, metadata.ErrAmbiguousJavDB
+		}
 		if err != nil {
 			return domain.MovieMetadata{}, err
-		}
-	}
-	if id == "" {
-		var candidates []domain.Movie
-		for _, query := range codeid.Queries(code) {
-			movies, err := s.catalogue.Search(ctx, query, domain.SearchOptions{Zone: domain.ZoneAll, Page: 1, Limit: 100})
-			if err != nil {
-				return domain.MovieMetadata{}, err
-			}
-			if len(movies) >= 100 {
-				return domain.MovieMetadata{}, fmt.Errorf("JavDB 检索结果过多，无法可靠确认影片")
-			}
-			for _, movie := range movies {
-				candidates = append(candidates, movie.Movie)
-			}
-		}
-		// Do not use ResolveMovieID here: it performs weaker matching internally.
-		// The metadata service owns matching layers across all sources.
-		for _, exact := range []bool{true, false} {
-			for _, candidate := range candidates {
-				matches := codeid.IsFormatEquivalent(candidate.Code, code)
-				if exact {
-					matches = codeid.Normalize(candidate.Code) == code
-				}
-				if !matches {
-					continue
-				}
-				if id != "" && id != candidate.ID {
-					return domain.MovieMetadata{}, metadata.ErrAmbiguousJavDB
-				}
-				id = candidate.ID
-			}
-			if id != "" {
-				break
-			}
-		}
-		if id == "" {
-			return domain.MovieMetadata{}, metadata.ErrNotFound
 		}
 	}
 	detail := s.catalogue.CatalogueDetail

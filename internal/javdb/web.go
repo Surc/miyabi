@@ -54,23 +54,10 @@ func (c *Client) movieDetailFromWeb(ctx context.Context, movieID string, apiErr 
 	if err == nil {
 		return detail, nil
 	}
-	if c.deferWebRateLimit(err) {
+	if c.deferRateLimit(err) {
 		return domain.MovieDetail{}, err
 	}
 	return domain.MovieDetail{}, domain.E(domain.KindUpstream, domain.PublicMessage(apiErr), errors.Join(apiErr, err))
-}
-
-func (c *Client) deferWebRateLimit(err error) bool {
-	var response *HTTPError
-	if !errors.As(err, &response) || response.StatusCode != http.StatusTooManyRequests {
-		return false
-	}
-	delay := response.RetryAfter
-	if delay <= 0 {
-		delay = time.Second
-	}
-	c.deferRequests(delay)
-	return true
 }
 
 func fetchWebMovie(ctx context.Context, client netx.FingerprintHTTPClient, movieID string) (domain.MovieDetail, error) {
@@ -97,7 +84,7 @@ func (c *Client) fetchWebHTML(ctx context.Context, path string, query url.Values
 		addr += "?" + encoded
 	}
 	body, err := fetchWebDocument(ctx, c.fingerprint, addr)
-	c.deferWebRateLimit(err)
+	c.deferRateLimit(err)
 	return body, err
 }
 

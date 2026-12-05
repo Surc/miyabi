@@ -3,9 +3,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { KeyRoundIcon } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { browseKeys } from '@/api/browse-cache'
 import { apiDelete, apiGet, apiPost, describeApiError } from '@/api/client'
-import { discoverKeys } from '@/api/movie-detail-cache'
+import { javdbSessionKey as queryKey, javdbSessionPath as path } from '@/api/javdb-session'
 import { InlineError } from '@/components/error-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -16,13 +15,12 @@ const sessionStatuses = {
   signed_out: { label: '未登录', variant: 'outline' },
   signed_in: { label: '已登录', variant: 'success' },
   expired: { label: '登录已失效', variant: 'destructive' },
-  unverified: { label: '暂无法确认', variant: 'outline' }
+  unverified: { label: '待检查', variant: 'outline' },
+  disabled: { label: '账号已禁用', variant: 'destructive' }
 } as const
 
 type JavDBSession = { configured: boolean; status: keyof typeof sessionStatuses }
-type SessionAction = 'login' | 'logout'
-const path = '/api/settings/javdb/session'
-const queryKey = ['settings', 'javdb-session'] as const
+type SessionAction = 'login' | 'logout' | 'check'
 
 export function JavDBSessionSection() {
   const queryClient = useQueryClient()
@@ -43,12 +41,12 @@ export function JavDBSessionSection() {
       const next = await send()
       await queryClient.cancelQueries({ queryKey })
       queryClient.setQueryData(queryKey, next)
-      void queryClient.invalidateQueries({ queryKey: discoverKeys.all })
-      void queryClient.invalidateQueries({ queryKey: [...browseKeys.all, 'rating', 'javdb'] })
-      toast.success(action === 'login' ? 'JavDB 登录成功' : '已退出 JavDB 登录')
+      if (action === 'login') toast.success('JavDB 登录成功')
+      if (action === 'logout') toast.success('已退出 JavDB 登录')
     } catch (error) {
       setError(describeApiError(error))
-      toast.error(action === 'login' ? 'JavDB 登录失败' : '退出 JavDB 登录失败')
+      if (action === 'login') toast.error('JavDB 登录失败')
+      if (action === 'logout') toast.error('退出 JavDB 登录失败')
     } finally {
       setPending(null)
     }
@@ -73,18 +71,21 @@ export function JavDBSessionSection() {
             {session.isFetching ? '正在检查…' : label}
           </Badge>
         </p>
-        {session.data?.configured && !session.isError ? (
+        {session.data?.configured && (status === 'signed_in' || status === 'unverified') ? (
           <Button
             type="button"
             variant="outline"
             size="xs"
             disabled={pending !== null || session.isFetching}
-            onClick={() => void session.refetch()}
+            onClick={() =>
+              void updateSession('check', () => apiPost<JavDBSession>(`${path}/check`))
+            }
           >
             检查登录状态
           </Button>
         ) : null}
       </div>
+      <p className="text-sm text-muted-foreground">登录用于手动检查状态和按页查询搜索结果。</p>
       {session.isError ? (
         <InlineError onRetry={() => void session.refetch()} retrying={session.isFetching}>
           {describeApiError(session.error)}
@@ -126,7 +127,11 @@ export function JavDBSessionSection() {
       ) : null}
       {pending ? (
         <p role="status" className="text-sm text-muted-foreground">
-          {pending === 'login' ? '正在登录 JavDB…' : '正在退出登录…'}
+          {pending === 'check'
+            ? '正在检查 JavDB 登录状态…'
+            : pending === 'login'
+              ? '正在登录 JavDB…'
+              : '正在退出登录…'}
         </p>
       ) : null}
       {error ? (

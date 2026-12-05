@@ -17,7 +17,6 @@ type transport struct {
 	host       string
 	client     netx.FingerprintHTTPClient
 	deviceUUID string
-	token      func() string
 }
 
 // routeTransport uses the managed client for normal API requests. Probe
@@ -76,14 +75,18 @@ func (t *transport) getJSON(
 	params url.Values,
 	destination any,
 ) error {
+	return t.getJSONWithToken(ctx, path, params, destination, "")
+}
+
+func (t *transport) getJSONWithToken(
+	ctx context.Context, path string, params url.Values, destination any, token string,
+) error {
 	request, err := t.newRequest(ctx, http.MethodGet, path, params, nil, time.Now().Unix())
 	if err != nil {
 		return err
 	}
-	if t.token != nil {
-		if token := t.token(); token != "" {
-			request.Header.Set("authorization", "Bearer "+token)
-		}
+	if token != "" {
+		request.Header.Set("authorization", "Bearer "+token)
 	}
 	return t.doJSON(request, destination)
 }
@@ -96,7 +99,11 @@ func (t *transport) doJSON(request *http.Request, destination any) error {
 	defer response.Body.Close()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.CopyN(io.Discard, response.Body, 4096)
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		if (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) &&
+			accountDisabled(body) {
+			return ErrAccountDisabled
+		}
 		return &HTTPError{StatusCode: response.StatusCode, RetryAfter: domain.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 	}
 

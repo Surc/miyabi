@@ -118,7 +118,7 @@ func TestNewRestoresAndRemovesJavDBSession(t *testing.T) {
 	}
 	defer service.Close()
 	client := service.javdb.(*javdb.Client)
-	if !client.HasSession() {
+	if client.SessionStatus() != javdb.SessionUnverified {
 		t.Fatal("saved JavDB session was not restored")
 	}
 	if err := service.LogoutJavDB(ctx); err != nil {

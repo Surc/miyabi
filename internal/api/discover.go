@@ -98,12 +98,16 @@ func discoverSearchHandler(discover CatalogueManager) gin.HandlerFunc {
 			Limit: query.Limit,
 		})
 		if err == nil && query.SameCode {
-			movies = slices.DeleteFunc(slices.Clone(movies), func(candidate catalogue.Movie) bool {
-				return !codeid.IsFormatEquivalent(candidate.Code, query.Query)
-			})
+			movies = filterSameCode(movies, query.Query)
 		}
 		respond(c, movies, err)
 	}
+}
+
+func filterSameCode(movies []catalogue.Movie, code string) []catalogue.Movie {
+	return slices.DeleteFunc(slices.Clone(movies), func(candidate catalogue.Movie) bool {
+		return !codeid.IsFormatEquivalent(candidate.Code, code)
+	})
 }
 
 func discoverBrowseHandler(discover CatalogueManager) gin.HandlerFunc {

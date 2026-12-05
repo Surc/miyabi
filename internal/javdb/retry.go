@@ -2,8 +2,22 @@ package javdb
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+func (c *Client) deferRateLimit(err error) bool {
+	var response *HTTPError
+	if !errors.As(err, &response) || response.StatusCode != 429 {
+		return false
+	}
+	delay := response.RetryAfter
+	if delay <= 0 {
+		delay = time.Second
+	}
+	c.deferRequests(delay)
+	return true
+}
 
 const (
 	maxRateLimitRetries = 3
@@ -27,25 +41,33 @@ func (c *Client) cooldown() time.Duration {
 	return time.Until(c.cooldownUntil)
 }
 
-func (c *Client) waitRequest(ctx context.Context, deadline time.Time) error {
+func (c *Client) waitCooldown(ctx context.Context, deadline time.Time) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if delay := c.cooldown(); delay > 0 {
-			// Do not truncate Retry-After and hit the server early. Long cooldowns
-			// survive this call; the caller can retry the failed item later.
-			if delay > time.Until(deadline) {
-				return &HTTPError{StatusCode: 429, RetryAfter: delay}
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-			continue
+		delay := c.cooldown()
+		if delay <= 0 {
+			return nil
+		}
+		// Long cooldowns outlive this call so callers never hit the server early.
+		if delay > time.Until(deadline) {
+			return &HTTPError{StatusCode: 429, RetryAfter: delay}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Client) waitRequest(ctx context.Context, deadline time.Time) error {
+	for {
+		if err := c.waitCooldown(ctx, deadline); err != nil {
+			return err
 		}
 		if err := c.limiter.Wait(ctx); err != nil {
 			return err

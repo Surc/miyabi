@@ -1,8 +1,13 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { LoaderCircleIcon, PauseIcon, PlayIcon, StarIcon } from 'lucide-react'
 import type { BrowseMoviesParams, DiscoverMovie } from '@/api/discover'
-import { browseImage, useBrowseRating, resetBrowseSessions } from '@/api/browse-cache'
-import { describeApiError, isJavDBLoginRequired } from '@/api/client'
+import {
+  browseImage,
+  useBrowseRating,
+  resetBrowseSessions,
+  useCachedJavDBRating
+} from '@/api/browse-cache'
+import { imageURL } from '@/api/client'
 import { MovieCard, MovieGridLayout } from '@/components/movie'
 import { MovieCardSkeleton } from '@/components/movie/movie-grid-skeleton'
 import { OwnedVersionBadge } from '@/components/movie/library-version-badge'
@@ -11,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { EmptyState } from '@/components/empty-state'
 import { InlineError } from '@/components/error-state'
+import { JavDBSessionSearch } from '@/components/javdb-session-search'
 import { ListPagination } from '@/components/list-pagination'
 import { MovieDetailTrigger } from '@/features/movie-detail/detail-trigger'
 import { isSubtitleLocalizationTag } from '@/lib/subtitle-tags'
@@ -83,8 +89,20 @@ export function CachedBrowseResults({
   searching?: boolean
 }) {
   const [subtitlesOnly, setSubtitlesOnly] = useState(false)
+  const [sessionPage, setSessionPage] = useState<{
+    query: string
+    page: number
+    rows: PreloadRow[]
+  }>()
   const { state, controller, settings } = useBrowsePreloader(params, query, page, subtitlesOnly)
-  const rows = state.rows.slice((page - 1) * 20, page * 20)
+  const sessionRows =
+    !subtitlesOnly && sessionPage?.query === query && sessionPage?.page === page
+      ? sessionPage.rows
+      : undefined
+  const visibleRows = sessionRows ?? state.rows
+  const visiblePage = sessionRows ? 1 : page
+  const phase = sessionRows ? 'complete' : state.phase
+  const hasRows = visibleRows.length > (visiblePage - 1) * 20
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -111,10 +129,17 @@ export function CachedBrowseResults({
           </Button>
         </div>
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={resetBrowseSessions}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setSessionPage(undefined)
+              resetBrowseSessions()
+            }}
+          >
             刷新列表
           </Button>
-          {settings.data ? (
+          {settings.data && !sessionRows ? (
             <PreloadActions
               state={state}
               pause={() => controller.pause()}
@@ -129,43 +154,62 @@ export function CachedBrowseResults({
       {settings.isError ? (
         <InlineError onRetry={() => void settings.refetch()}>预加载设置读取失败</InlineError>
       ) : null}
-      {state.phase === 'error' ? (
+      {phase === 'error' ? (
         <InlineError>
           {state.error ?? '部分资源读取失败，已有作品仍可浏览，请重试预加载'}
         </InlineError>
       ) : null}
-      {rows.length ? (
-        <CurrentBrowsePage
-          rows={state.rows}
+      {phase === 'error' && state.loginRequired && !subtitlesOnly && query ? (
+        <JavDBSessionSearch
+          key={JSON.stringify([query, page])}
+          query={query}
           page={page}
-          phase={state.phase}
-          fill={!state.exhausted}
+          limit={20}
+          onResults={movies =>
+            setSessionPage({ query, page, rows: movies.map(movie => ({ movie })) })
+          }
         />
-      ) : state.phase === 'loading' || settings.isPending ? (
+      ) : null}
+      {hasRows ? (
+        <CurrentBrowsePage
+          rows={visibleRows}
+          page={visiblePage}
+          phase={phase}
+          fill={!sessionRows && !state.exhausted}
+          checkingResources={subtitlesOnly}
+          useSearchCover={!!sessionRows}
+        />
+      ) : phase === 'loading' || settings.isPending ? (
         <CurrentBrowsePage rows={[]} page={1} phase="loading" fill />
       ) : (
         <EmptyState
           title={
-            state.phase === 'complete'
+            phase === 'complete'
               ? subtitlesOnly
                 ? '已加载作品中暂无中文字幕资源'
                 : searching
                   ? '没有搜索结果'
                   : '暂无内容'
-              : state.phase === 'error'
+              : phase === 'error'
                 ? '本页尚未加载，请重试预加载'
-                : '等待作品资料与磁力确认'
+                : subtitlesOnly
+                  ? '等待磁力确认'
+                  : '等待作品列表'
           }
         />
       )}
       <ListPagination
         page={page}
         totalPages={Math.max(page, Math.ceil(state.rows.length / 20))}
-        hasMore={state.rows.length > page * 20 || !state.exhausted}
-        disabled={!settings.data || (rows.length === 0 && state.phase === 'loading')}
+        hasMore={
+          sessionRows
+            ? sessionRows.length === 20
+            : state.rows.length > page * 20 || !state.exhausted
+        }
+        disabled={!settings.data || (!hasRows && phase === 'loading')}
         onPageChange={onPageChange}
       />
-      {state.exhausted && state.phase === 'complete' ? (
+      {!sessionRows && state.exhausted && phase === 'complete' ? (
         <p className="text-center text-xs text-muted-foreground">
           已到来源末尾，共 {state.rows.length} 部符合条件的作品。
         </p>
@@ -177,18 +221,27 @@ export function CurrentBrowsePage({
   rows,
   page,
   phase = 'complete',
-  fill = false
+  fill = false,
+  checkingResources = false,
+  useSearchCover = false
 }: {
   rows: PreloadRow[]
   page: number
   phase?: PreloadState['phase']
   fill?: boolean
+  checkingResources?: boolean
+  useSearchCover?: boolean
 }) {
   const visible = rows.slice((page - 1) * 20, page * 20)
   return (
     <MovieGridLayout>
       {visible.map(row => (
-        <CachedMovieCard key={row.movie.id} row={row} phase={phase} />
+        <CachedMovieCard
+          key={row.movie.id}
+          row={row}
+          resourcePhase={checkingResources ? phase : undefined}
+          useSearchCover={useSearchCover}
+        />
       ))}
       {fill && phase === 'loading'
         ? Array.from({ length: 20 - visible.length }, (_, index) => (
@@ -198,7 +251,15 @@ export function CurrentBrowsePage({
     </MovieGridLayout>
   )
 }
-function CachedMovieCard({ row, phase }: { row: PreloadRow; phase: PreloadState['phase'] }) {
+function CachedMovieCard({
+  row,
+  resourcePhase,
+  useSearchCover
+}: {
+  row: PreloadRow
+  resourcePhase?: PreloadState['phase']
+  useSearchCover: boolean
+}) {
   const resource = row.resources
   const movie: DiscoverMovie = row.movie
   const count = resource?.data.magnet_count
@@ -206,15 +267,18 @@ function CachedMovieCard({ row, phase }: { row: PreloadRow; phase: PreloadState[
   return (
     <MovieDetailTrigger movie={{ id: movie.id }} className="block rounded-2xl outline-ring">
       <MovieCard
-        movie={{ ...movie, cover: movie.cover ? browseImage(movie.id) : '' }}
+        movie={{
+          ...movie,
+          cover: movie.cover ? (useSearchCover ? imageURL(movie.cover) : browseImage(movie.id)) : ''
+        }}
         description={movie.release_date}
         state={<MovieStateBadge movie={movie} />}
         coverOverlay={
           <>
             <OwnedVersionBadge movie={movie} />
-            {!ready ? (
+            {!ready && resourcePhase ? (
               <div className="absolute top-2 right-2">
-                <ResourceLoadingBadge phase={phase} />
+                <ResourceLoadingBadge phase={resourcePhase} />
               </div>
             ) : null}
           </>
@@ -234,48 +298,70 @@ function CachedMovieCard({ row, phase }: { row: PreloadRow; phase: PreloadState[
         ) : null}
         {ready ? <Badge variant="outline">{count ?? 0} 条磁力</Badge> : null}
         <div className="flex w-full flex-wrap gap-x-3 gap-y-1">
-          <CardRating id={movie.id} source="javdb" />
-          <CardRating id={movie.id} source="javlibrary" />
+          {movie.rating > 0 ? (
+            <RatingLabel label={movie.rating_source === 'fanza' ? 'FANZA' : 'JavDB'}>
+              {movie.rating.toFixed(1)}/{movie.rating_max || 5}
+            </RatingLabel>
+          ) : (
+            <CachedJavDBCardRating id={movie.id} />
+          )}
+          {movie.code ? <LibraryCardRating movie={movie} /> : null}
         </div>
       </MovieCard>
     </MovieDetailTrigger>
   )
 }
-function CardRating({ id, source }: { id: string; source: 'javdb' | 'javlibrary' }) {
-  const query = useBrowseRating(id, source)
+function CachedJavDBCardRating({ id }: { id: string }) {
+  const query = useCachedJavDBRating(id)
   const rating = query.data?.data
-  const loginRequired = isJavDBLoginRequired(query.error)
-  const label = rating?.source === 'fanza' ? 'FANZA' : source === 'javdb' ? 'JavDB' : 'JavLibrary'
   return (
-    <span
-      className="inline-flex items-center gap-1 text-xs text-muted-foreground"
+    <RatingLabel label={rating?.source === 'fanza' ? 'FANZA' : 'JavDB'}>
+      {rating?.found && rating.score !== null ? `${rating.score.toFixed(1)}/${rating.max}` : '—'}
+    </RatingLabel>
+  )
+}
+
+function LibraryCardRating({ movie }: { movie: DiscoverMovie }) {
+  const query = useBrowseRating(movie.id, 'javlibrary', true, movie.code)
+  const rating = query.data?.data
+  return (
+    <RatingLabel
+      label="JavLibrary"
       title={
         query.data
           ? `${query.data.stale ? '旧缓存，等待更新 · ' : ''}${new Date(query.data.updated_at).toLocaleString()}`
           : query.isError
-            ? loginRequired
-              ? describeApiError(query.error)
-              : '评分暂不可用，不影响预加载'
+            ? '评分暂不可用'
             : '正在读取评分'
       }
     >
+      {query.isPending ? (
+        <LoaderCircleIcon className="size-3 animate-spin" aria-label="JavLibrary 加载中" />
+      ) : rating?.found && rating.score !== null ? (
+        `${rating.score.toFixed(1)}/${rating.max}`
+      ) : query.isError ? (
+        '暂不可用'
+      ) : (
+        '—'
+      )}
+    </RatingLabel>
+  )
+}
+
+function RatingLabel({
+  label,
+  title,
+  children
+}: {
+  label: string
+  title?: string
+  children: ReactNode
+}) {
+  return (
+    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground" title={title}>
       <StarIcon className="size-3 text-amber-500" />
       {label}
-      <strong className="font-medium text-foreground">
-        {query.isPending ? (
-          <LoaderCircleIcon className="size-3 animate-spin" aria-label={`${label} 加载中`} />
-        ) : rating?.found && rating.score !== null ? (
-          `${rating.score.toFixed(1)}/${rating.max}`
-        ) : query.isError ? (
-          loginRequired ? (
-            '需登录'
-          ) : (
-            '暂不可用'
-          )
-        ) : (
-          '—'
-        )}
-      </strong>
+      <strong className="font-medium text-foreground">{children}</strong>
     </span>
   )
 }

@@ -5,28 +5,24 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ppxb/miyabi/internal/catalogue"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/metadata"
 )
 
 type javdbStub struct {
-	refreshes        int
-	search           []catalogue.Movie
-	detail           domain.MovieDetail
-	queries, details int
-	resolveCalls     int
-	resolvedID       string
-	resolveErr       error
-	err              error
-	searchByQuery    map[string][]catalogue.Movie
-	queried          []string
-	requestedID      string
+	refreshes    int
+	detail       domain.MovieDetail
+	details      int
+	resolveCalls int
+	resolvedID   string
+	resolveErr   error
+	err          error
+	requestedID  string
 }
 
-func (s *javdbStub) ResolveMovieID(_ context.Context, code string) (string, error) {
+func (s *javdbStub) ResolveMovieID(context.Context, string) (string, error) {
 	s.resolveCalls++
-	s.queried = append(s.queried, code)
 	if s.resolveErr != nil {
 		return "", s.resolveErr
 	}
@@ -36,14 +32,6 @@ func (s *javdbStub) ResolveMovieID(_ context.Context, code string) (string, erro
 	return s.resolvedID, nil
 }
 
-func (s *javdbStub) Search(_ context.Context, query string, _ domain.SearchOptions) ([]catalogue.Movie, error) {
-	s.queries++
-	s.queried = append(s.queried, query)
-	if s.searchByQuery != nil {
-		return s.searchByQuery[query], s.err
-	}
-	return s.search, s.err
-}
 func (s *javdbStub) CatalogueDetail(_ context.Context, id string) (domain.MovieDetail, error) {
 	s.details++
 	s.requestedID = id
@@ -60,7 +48,7 @@ func TestJavDBKnownIDSkipsSearchAndDoesNotMutateCatalogueCache(t *testing.T) {
 	s := &javdbStub{resolvedID: "known", detail: domain.MovieDetail{Movie: domain.Movie{ID: "known", Code: "ABP-123", Title: "Title", Cover: "cover",
 		Actors: []domain.Actor{{ID: "actor", Name: "Actor"}}, Tags: []domain.Tag{{ID: "tag", Name: "Tag"}}, Maker: &domain.Maker{ID: "maker", Name: "Studio"}}}}
 	m, err := NewJavDB(s).Fetch(t.Context(), domain.MovieRef{Code: "ABP-123", JavDBID: "known"})
-	if err != nil || s.resolveCalls != 0 || s.queries != 0 || s.details != 1 || m.Detail.Sources[0].Provider != "javdb" || m.Detail.Actors[0].Provider != "javdb" || m.Images[0].Provider != "javdb" {
+	if err != nil || s.resolveCalls != 0 || s.details != 1 || m.Detail.Sources[0].Provider != "javdb" || m.Detail.Actors[0].Provider != "javdb" || m.Images[0].Provider != "javdb" {
 		t.Fatalf("result=%+v err=%v", m, err)
 	}
 	if s.detail.Actors[0].Provider != "" || s.detail.Tags[0].Provider != "" || s.detail.Maker.Provider != "" {
@@ -101,9 +89,9 @@ func TestJavDBPropagatesResolveError(t *testing.T) {
 }
 
 func TestJavDBRejectsAmbiguousYearVariants(t *testing.T) {
-	s := &javdbStub{resolveErr: domain.E(domain.KindConflict, "ambiguous year spelling", nil)}
+	s := &javdbStub{resolveErr: javdb.ErrAmbiguousMovie}
 	_, err := NewJavDB(s).Fetch(t.Context(), domain.MovieRef{Code: "STUDIO.26.09.27"})
-	if domain.KindOf(err) != domain.KindConflict {
+	if !errors.Is(err, metadata.ErrAmbiguousJavDB) {
 		t.Fatalf("ambiguity not reported: %v", err)
 	}
 }

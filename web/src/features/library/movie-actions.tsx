@@ -9,11 +9,12 @@ import {
 import { useContext, useState } from 'react'
 import { toast } from 'sonner'
 
-import { describeApiError, imageURL } from '@/api/client'
-import { useSearchMovies } from '@/api/discover'
+import { describeApiError, imageURL, isJavDBLoginRequired } from '@/api/client'
+import { useSearchMovies, type DiscoverMovie } from '@/api/discover'
 import { useRescrapeLibraryMovie, type LibraryMovie } from '@/api/library'
 import { fetchMpvLink } from '@/api/play'
 import { InlineError } from '@/components/error-state'
+import { JavDBSessionSearch } from '@/components/javdb-session-search'
 import { Button } from '@/components/ui/button'
 import { ContextMenuContent, ContextMenuItem } from '@/components/ui/context-menu'
 import {
@@ -39,6 +40,7 @@ export function LibraryMovieActions({
   const [action, setAction] = useState<'code' | 'javdb' | null>(null)
   const [code, setCode] = useState(movie.code)
   const [javdbID, setJavDBID] = useState('')
+  const [sessionCandidates, setSessionCandidates] = useState<DiscoverMovie[]>()
   const scrape = useRescrapeLibraryMovie(movie.id)
   const notifyScan = useNotifyScanTask()
   const busy = disabled || scrape.isPending
@@ -48,11 +50,11 @@ export function LibraryMovieActions({
     limit: 100,
     sameCode: true
   })
-  const candidates = search.data
+  const candidates = sessionCandidates ?? search.data
   const canSubmit =
     !busy &&
     (choosingJavDB
-      ? !search.isError && candidates?.some(item => item.id === javdbID)
+      ? (!search.isError || !!sessionCandidates) && candidates?.some(item => item.id === javdbID)
       : code.trim() && code.trim() !== movie.code)
 
   const [managingSubtitles, setManagingSubtitles] = useState(false)
@@ -108,6 +110,7 @@ export function LibraryMovieActions({
           onClick={() => {
             scrape.reset()
             setJavDBID('')
+            setSessionCandidates(undefined)
             setAction('javdb')
           }}
         >
@@ -157,14 +160,25 @@ export function LibraryMovieActions({
             }}
           >
             {choosingJavDB ? (
-              search.isPending ? (
+              search.isPending && !sessionCandidates ? (
                 <p role="status" className="text-muted-foreground">
                   正在查找 JavDB 条目…
                 </p>
-              ) : search.isError ? (
-                <InlineError onRetry={() => void search.refetch()} retrying={search.isFetching}>
-                  {describeApiError(search.error)}
-                </InlineError>
+              ) : search.isError && !sessionCandidates ? (
+                <div className="space-y-2">
+                  <InlineError onRetry={() => void search.refetch()} retrying={search.isFetching}>
+                    {describeApiError(search.error)}
+                  </InlineError>
+                  {isJavDBLoginRequired(search.error) ? (
+                    <JavDBSessionSearch
+                      query={movie.code}
+                      page={1}
+                      limit={100}
+                      sameCode
+                      onResults={setSessionCandidates}
+                    />
+                  ) : null}
+                </div>
               ) : candidates?.length ? (
                 <fieldset
                   aria-label="JavDB 条目"

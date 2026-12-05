@@ -1,5 +1,6 @@
 import type { DiscoverMovie } from '../../../api/discover'
 import type { Cached, ResourceSnapshot, ResourceStatus } from '../../../api/browse-cache'
+import { isJavDBLoginRequired } from '../../../api/client'
 import { isSubtitleLocalizationTag } from '@/lib/subtitle-tags'
 
 export type PreloadPhase = 'loading' | 'paused' | 'error' | 'complete'
@@ -12,6 +13,7 @@ export type PreloadState = {
   ready: number
   exhausted: boolean
   error?: string
+  loginRequired?: boolean
 }
 type Fetchers = {
   page: (
@@ -26,8 +28,8 @@ type Fetchers = {
   ) => Promise<Cached<ResourceSnapshot>>
 }
 
-// Source pages and display pages have different meanings. Only complete,
-// fresh, matching resources count toward the configurable display-page target.
+// The subtitle filter fills display pages with confirmed matches. Ordinary
+// pages use the list data alone.
 export class BrowsePreloader {
   private entries: Entry[] = []
   private ids = new Set<string>()
@@ -36,6 +38,7 @@ export class BrowsePreloader {
   private target = 120
   private phase: PreloadPhase = 'paused'
   private error?: string
+  private loginRequired = false
   private preview: DiscoverMovie[] = []
   private abort?: AbortController
   private running?: Promise<void>
@@ -76,7 +79,10 @@ export class BrowsePreloader {
     return !this.subtitlesOnly || entry.resources?.data.has_subtitle === true
   }
   private ready(entry: Entry) {
-    return !!entry.resources && !entry.resources.stale && entry.resources.data.complete
+    return (
+      !this.subtitlesOnly ||
+      (!!entry.resources && !entry.resources.stale && entry.resources.data.complete)
+    )
   }
   private emit() {
     const rows = this.entries.filter(entry => this.matches(entry))
@@ -86,7 +92,8 @@ export class BrowsePreloader {
       target: this.target,
       ready: this.entries.filter(entry => this.matches(entry) && this.ready(entry)).length,
       exhausted: this.ended,
-      error: this.error
+      error: this.error,
+      loginRequired: this.loginRequired
     }
     for (const listener of this.listeners) listener()
   }
@@ -139,6 +146,7 @@ export class BrowsePreloader {
     this.userPaused = false
     this.phase = 'loading'
     this.error = undefined
+    this.loginRequired = false
     const abort = new AbortController()
     this.abort = abort
     this.emit()
@@ -147,6 +155,7 @@ export class BrowsePreloader {
         if (!abort.signal.aborted) {
           this.phase = 'error'
           this.error = error instanceof Error ? error.message : '预加载失败，请重试'
+          this.loginRequired = isJavDBLoginRequired(error)
         }
       })
       .finally(() => {
@@ -171,19 +180,7 @@ export class BrowsePreloader {
     this.listeners.clear()
   }
   private async pump(signal: AbortSignal) {
-    let pageError: unknown
     while (!signal.aborted) {
-      // Ordinary list pages can render before resource confirmation finishes.
-      // One unavailable movie must not hide every following page.
-      if (!this.subtitlesOnly && !this.ended && this.entries.length < this.target && !pageError) {
-        try {
-          await this.readPage(signal)
-        } catch (error) {
-          if (signal.aborted) return
-          pageError = error
-        }
-        continue
-      }
       const pending = this.entries.filter(entry => !this.ready(entry))
       if (pending.length) {
         let cursor = 0
@@ -215,7 +212,6 @@ export class BrowsePreloader {
         // Keep lightweight negative summaries in source order so TTL expiry
         // can discover newly added subtitles, including after reaching EOF.
       }
-      if (pageError) throw pageError
       const count = this.entries.filter(entry => this.ready(entry) && this.matches(entry)).length
       if (count >= this.target || this.ended) {
         this.phase = 'complete'
