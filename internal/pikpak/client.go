@@ -1,0 +1,1134 @@
+// Package pikpak implements the PikPak client used by the storage provider.
+// Login mirrors the official web client: the browser shows the URL returned by
+// the OAuth device authorization endpoint as a QR code.
+package pikpak
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
+	"github.com/ppxb/miyabi/internal/pan"
+)
+
+const (
+	userBase    = "https://user.mypikpak.com"
+	apiBase     = "https://api-drive.mypikpak.com"
+	clientID    = "YUMx5nI8ZU8Ap8pm"
+	clientVer   = "2.0.0"
+	packageName = "mypikpak.com"
+	userAgent   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+		"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	maxBody = 16 << 20
+)
+
+const listCacheTTL = 30 * time.Second
+
+// Client implements drive.Client for PikPak. Login, account lookup, directory
+// listing, and file lookup are implemented; other file operations are not wired
+// yet.
+type Client struct {
+	http     *http.Client
+	media    *http.Client
+	userBase string
+	apiBase  string
+	did      string
+
+	mu         sync.Mutex
+	lists      map[string]listCacheEntry
+	dirNames   map[string]string
+	dirParents map[string]string
+
+	captchaMu sync.Mutex
+	captchas  map[string]captchaEntry
+	userID    string
+}
+
+type listCacheEntry struct {
+	files     []pan.File
+	fetchedAt time.Time
+}
+
+type captchaEntry struct {
+	token     string
+	expiresAt time.Time
+}
+
+var captchaSalts = []string{
+	"C9qPpZLN8ucRTaTiUMWYS9cQvWOE",
+	"+r6CQVxjzJV6LCV",
+	"F",
+	"pFJRC",
+	"9WXYIDGrwTCz2OiVlgZa90qpECPD6olt",
+	"/750aCr4lm/Sly/c",
+	"RB+DT/gZCrbV",
+	"",
+	"CyLsf7hdkIRxRm215hl",
+	"7xHvLi2tOYP0Y92b",
+	"ZGTXXxu8E/MIWaEDB+Sm/",
+	"1UI3",
+	"E7fP5Pfijd+7K+t6Tg/NhuLq0eEUVChpJSkrKxpO",
+	"ihtqpG6FMt65+Xk+tWUH2",
+	"NhXXU9rg4XXdzo7u5o",
+}
+
+func md5Hex(text string) string {
+	sum := md5.Sum([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func captchaSign(deviceID string) (timestamp, sign string) {
+	timestamp = strconv.FormatInt(time.Now().UnixMilli(), 10)
+	text := clientID + clientVer + packageName + deviceID + timestamp
+	for _, salt := range captchaSalts {
+		text = md5Hex(text + salt)
+	}
+	return timestamp, "1." + text
+}
+
+func New() *Client { return NewWithBases(userBase, apiBase) }
+
+// NewWithBases allows tests to point the client at a local server.
+func NewWithBases(userURL, apiURL string) *Client {
+	apiTransport := netx.NewThrottleTransport(netx.DefaultThrottleOptions(http.DefaultTransport))
+	mediaTransport := http.DefaultTransport.(*http.Transport).Clone()
+	mediaTransport.ResponseHeaderTimeout = 35 * time.Second
+	return &Client{
+		http:       &http.Client{Transport: apiTransport},
+		media:      &http.Client{Transport: mediaTransport},
+		userBase:   userURL,
+		apiBase:    apiURL,
+		did:        newDeviceID(),
+		lists:      make(map[string]listCacheEntry),
+		dirNames:   make(map[string]string),
+		dirParents: make(map[string]string),
+		captchas:   make(map[string]captchaEntry),
+	}
+}
+
+func (c *Client) Close() {
+	c.http.CloseIdleConnections()
+	c.media.CloseIdleConnections()
+}
+
+func newDeviceID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return strings.Repeat("0", 32)
+	}
+	sum := md5.Sum(raw[:])
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *Client) request(ctx context.Context, method, address, token string, body any) (int, []byte, error) {
+	return c.requestWithHeaders(ctx, method, address, token, body, nil)
+}
+
+func (c *Client) requestWithHeaders(ctx context.Context, method, address, token string, body any, extra map[string]string) (int, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, address, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("accept", "*/*")
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("origin", "https://mypikpak.com")
+	req.Header.Set("referer", "https://mypikpak.com/")
+	req.Header.Set("user-agent", userAgent)
+	req.Header.Set("x-client-id", clientID)
+	req.Header.Set("x-client-version", clientVer)
+	req.Header.Set("x-device-id", c.did)
+	for key, value := range extra {
+		req.Header.Set(key, value)
+	}
+	if token != "" {
+		req.Header.Set("authorization", "Bearer "+token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, domain.E(domain.KindUpstream, "PikPak 请求失败", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return 0, nil, domain.E(domain.KindUpstream, "读取 PikPak 响应失败", err)
+	}
+	return resp.StatusCode, raw, nil
+}
+
+func (c *Client) call(ctx context.Context, method, address, token string, body, out any) error {
+	return c.callWithHeaders(ctx, method, address, token, body, out, nil)
+}
+
+func (c *Client) callWithHeaders(ctx context.Context, method, address, token string, body, out any, extra map[string]string) error {
+	status, raw, err := c.requestWithHeaders(ctx, method, address, token, body, extra)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return pan.ErrUnauthorized
+	}
+	if status == http.StatusTooManyRequests || pan.IsRateLimitMessage(string(raw)) {
+		return pan.NewRateLimitError("PikPak 请求过于频繁，请稍后再试")
+	}
+	if status < 200 || status >= 300 {
+		return domain.E(domain.KindUpstream, fmt.Sprintf("PikPak 返回 HTTP %d%s", status, upstreamDetail(raw)), nil)
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return domain.E(domain.KindUpstream, "解析 PikPak 响应失败", err)
+		}
+	}
+	return nil
+}
+
+// callAPI adds the captcha token required by PikPak's drive endpoints.
+func (c *Client) callAPI(ctx context.Context, method, address, token string, body, out any) error {
+	action := method + ":" + requestPath(address)
+	captcha, err := c.captchaToken(ctx, action)
+	if err != nil {
+		return err
+	}
+	return c.callWithHeaders(ctx, method, address, token, body, out, map[string]string{
+		"x-captcha-token": captcha,
+	})
+}
+
+func requestPath(address string) string {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return address
+	}
+	return parsed.Path
+}
+
+func (c *Client) setUserID(id string) {
+	if id == "" {
+		return
+	}
+	c.captchaMu.Lock()
+	c.userID = id
+	c.captchaMu.Unlock()
+}
+
+func (c *Client) captchaToken(ctx context.Context, action string) (string, error) {
+	c.captchaMu.Lock()
+	if entry, ok := c.captchas[action]; ok && time.Now().Before(entry.expiresAt) {
+		token := entry.token
+		c.captchaMu.Unlock()
+		return token, nil
+	}
+	userID := c.userID
+	c.captchaMu.Unlock()
+
+	timestamp, sign := captchaSign(c.did)
+	meta := map[string]string{
+		"captcha_sign":   sign,
+		"client_version": clientVer,
+		"package_name":   packageName,
+		"timestamp":      timestamp,
+	}
+	if userID != "" {
+		meta["user_id"] = userID
+	}
+	status, raw, err := c.request(ctx, http.MethodPost, c.userBase+"/v1/shield/captcha/init", "", map[string]any{
+		"action":    action,
+		"client_id": clientID,
+		"device_id": c.did,
+		"meta":      meta,
+	})
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return "", pan.ErrUnauthorized
+	}
+	if status < 200 || status >= 300 {
+		return "", domain.E(domain.KindUpstream, fmt.Sprintf("PikPak captcha 初始化失败 HTTP %d%s", status, upstreamDetail(raw)), nil)
+	}
+	var result struct {
+		CaptchaToken string `json:"captcha_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return "", domain.E(domain.KindUpstream, "解析 PikPak captcha 响应失败", err)
+	}
+	if result.CaptchaToken == "" {
+		return "", domain.E(domain.KindUpstream, "PikPak captcha 未返回 token", nil)
+	}
+	lifetime := time.Duration(result.ExpiresIn) * time.Second
+	if lifetime <= 0 {
+		lifetime = 5 * time.Minute
+	}
+	if lifetime > 10*time.Second {
+		lifetime -= 10 * time.Second
+	}
+	c.captchaMu.Lock()
+	c.captchas[action] = captchaEntry{token: result.CaptchaToken, expiresAt: time.Now().Add(lifetime)}
+	c.captchaMu.Unlock()
+	return result.CaptchaToken, nil
+}
+
+func upstreamDetail(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+		Message          string `json:"message"`
+	}
+	if json.Unmarshal(raw, &payload) == nil {
+		for _, value := range []string{payload.ErrorDescription, payload.Error, payload.Message} {
+			if value = strings.TrimSpace(value); value != "" {
+				return ": " + value
+			}
+		}
+	}
+	return ""
+}
+
+// DeviceLogin is the device authorization response behind the website's QR
+// login. VerificationURIComplete is the URL the web client renders as a QR code.
+type DeviceLogin struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	ExpiresIn               int64  `json:"expires_in"`
+	Interval                int64  `json:"interval"`
+	VerificationURI         string `json:"verification_url"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ShortURIComplete        string `json:"short_uri_complete"`
+}
+
+// BeginDeviceLogin starts the same device authorization flow as the official
+// website.
+func (c *Client) BeginDeviceLogin(ctx context.Context) (DeviceLogin, error) {
+	var result DeviceLogin
+	if err := c.call(ctx, http.MethodPost, c.userBase+"/v1/auth/device/code", "", map[string]string{
+		"client_id": clientID,
+		"scope":     "user",
+	}, &result); err != nil {
+		if errors.Is(err, pan.ErrUnauthorized) {
+			return DeviceLogin{}, domain.E(domain.KindUpstream, "PikPak 登录请求被拒绝", nil)
+		}
+		return DeviceLogin{}, err
+	}
+	if result.DeviceCode == "" || result.VerificationURIComplete == "" && result.ShortURIComplete == "" {
+		return DeviceLogin{}, domain.E(domain.KindUpstream, "PikPak 未返回扫码登录信息", nil)
+	}
+	return result, nil
+}
+
+// PollDeviceLogin performs one device authorization check. OAuth pending and
+// slow_down responses are waiting states, not errors.
+func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (pan.Tokens, pan.LoginState, error) {
+	status, raw, err := c.request(ctx, http.MethodPost, c.userBase+"/v1/auth/token", "", map[string]string{
+		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+		"device_code": deviceCode,
+		"client_id":   clientID,
+	})
+	if err != nil {
+		return pan.Tokens{}, pan.LoginWaiting, err
+	}
+	var result struct {
+		AccessToken      string `json:"access_token"`
+		RefreshToken     string `json:"refresh_token"`
+		ExpiresIn        int64  `json:"expires_in"`
+		Sub              string `json:"sub"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &result); err != nil && status >= 200 && status < 300 {
+			return pan.Tokens{}, pan.LoginWaiting,
+				domain.E(domain.KindUpstream, "解析 PikPak 登录响应失败", err)
+		}
+	}
+	switch result.Error {
+	case "authorization_pending", "slow_down":
+		return pan.Tokens{}, pan.LoginWaiting, nil
+	case "waiting_consent":
+		return pan.Tokens{}, pan.LoginScanned, nil
+	case "access_denied":
+		return pan.Tokens{}, pan.LoginCanceled, nil
+	case "expired_token", "invalid_grant":
+		return pan.Tokens{}, pan.LoginExpired, nil
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return pan.Tokens{}, pan.LoginWaiting,
+			domain.E(domain.KindUpstream, "PikPak 登录请求被拒绝", nil)
+	}
+	if status == http.StatusTooManyRequests {
+		return pan.Tokens{}, pan.LoginWaiting,
+			pan.NewRateLimitError("PikPak 登录请求过于频繁，请稍后再试")
+	}
+	if status < 200 || status >= 300 {
+		detail := strings.TrimSpace(result.ErrorDescription)
+		if detail == "" {
+			detail = strings.TrimSpace(result.Error)
+		}
+		message := "PikPak 登录失败"
+		if detail != "" {
+			message += ": " + detail
+		}
+		return pan.Tokens{}, pan.LoginWaiting, domain.E(domain.KindUpstream, message, nil)
+	}
+	if result.AccessToken == "" {
+		return pan.Tokens{}, pan.LoginWaiting,
+			domain.E(domain.KindUpstream, "PikPak 登录未返回令牌", nil)
+	}
+	if result.RefreshToken == "" {
+		return pan.Tokens{}, pan.LoginWaiting,
+			domain.E(domain.KindUpstream, "PikPak 登录未返回刷新令牌", nil)
+	}
+	c.setUserID(result.Sub)
+	return tokensOf(result.AccessToken, result.RefreshToken, result.ExpiresIn), pan.LoginAuthorized, nil
+}
+
+// userWire is the profile shape returned by /v1/user/me. Some PikPak web
+// responses wrap it under data.value.data; Account accepts both shapes.
+type userWire struct {
+	Sub      string `json:"sub"`
+	Name     string `json:"name"`
+	Nickname string `json:"nickname"`
+	Email    string `json:"email"`
+	Picture  string `json:"picture"`
+	Avatar   string `json:"avatar"`
+}
+
+// Account returns the signed-in profile and storage usage.
+func (c *Client) Account(ctx context.Context, accessToken string) (pan.Account, error) {
+	var raw json.RawMessage
+	if err := c.call(ctx, http.MethodGet, c.userBase+"/v1/user/me", accessToken, nil, &raw); err != nil {
+		return pan.Account{}, err
+	}
+	var me userWire
+	if err := json.Unmarshal(raw, &me); err != nil {
+		return pan.Account{}, domain.E(domain.KindUpstream, "解析 PikPak 账号响应失败", err)
+	}
+	if me.Sub == "" {
+		var wrapped struct {
+			Data struct {
+				Value struct {
+					Data userWire `json:"data"`
+				} `json:"value"`
+			} `json:"data"`
+			Value struct {
+				Data userWire `json:"data"`
+			} `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &wrapped); err != nil {
+			return pan.Account{}, domain.E(domain.KindUpstream, "解析 PikPak 账号响应失败", err)
+		}
+		if wrapped.Data.Value.Data.Sub != "" {
+			me = wrapped.Data.Value.Data
+		} else if wrapped.Value.Data.Sub != "" {
+			me = wrapped.Value.Data
+		}
+	}
+	name := firstNonEmpty(me.Name, me.Nickname, me.Sub, me.Email)
+	if me.Sub == "" {
+		if me.Email == "" {
+			return pan.Account{}, domain.E(domain.KindUpstream, "PikPak 账号响应缺少用户 ID", nil)
+		}
+		me.Sub = me.Email
+	}
+	c.setUserID(me.Sub)
+	account := pan.Account{
+		ID:     me.Sub,
+		Name:   name,
+		Avatar: firstNonEmpty(me.Picture, me.Avatar),
+	}
+	space, err := c.space(ctx, accessToken)
+	if err != nil {
+		if errors.Is(err, pan.ErrUnauthorized) {
+			return pan.Account{}, err
+		}
+		return account, nil
+	}
+	account.Space = space
+	return account, nil
+}
+
+type quotaWire struct {
+	Limit flexInt64 `json:"limit"`
+	Usage flexInt64 `json:"usage"`
+}
+
+func (q quotaWire) empty() bool {
+	return q.Limit == 0 && q.Usage == 0
+}
+
+type aboutWire struct {
+	Quota quotaWire `json:"quota"`
+	Data  struct {
+		Value struct {
+			Quota quotaWire `json:"quota"`
+		} `json:"value"`
+	} `json:"data"`
+	Value struct {
+		Quota quotaWire `json:"quota"`
+	} `json:"value"`
+}
+
+func (c *Client) readQuota(ctx context.Context, accessToken, address string) (quotaWire, error) {
+	var about aboutWire
+	if err := c.callAPI(ctx, http.MethodGet, address, accessToken, nil, &about); err != nil {
+		return quotaWire{}, err
+	}
+	quota := about.Quota
+	if quota.empty() {
+		if !about.Data.Value.Quota.empty() {
+			quota = about.Data.Value.Quota
+		} else if !about.Value.Quota.empty() {
+			quota = about.Value.Quota
+		}
+	}
+	return quota, nil
+}
+
+func (c *Client) space(ctx context.Context, accessToken string) (pan.AccountSpace, error) {
+	quota, err := c.readQuota(ctx, accessToken, c.apiBase+"/drive/v1/about?with_quotas=true")
+	if err != nil || quota.empty() {
+		fallback, fallbackErr := c.readQuota(ctx, accessToken, c.apiBase+"/drive/v1/about")
+		if fallbackErr == nil && !fallback.empty() {
+			quota, err = fallback, nil
+		} else if err != nil {
+			err = fallbackErr
+		}
+	}
+	if err != nil {
+		return pan.AccountSpace{}, err
+	}
+	total := int64(quota.Limit)
+	used := int64(quota.Usage)
+	if total < 0 {
+		total = 0
+	}
+	if used < 0 {
+		used = 0
+	}
+	remaining := total - used
+	if remaining < 0 {
+		remaining = 0
+	}
+	return pan.AccountSpace{
+		Total:     pan.SpaceAmount{Bytes: total, Formatted: formatBytes(total)},
+		Used:      pan.SpaceAmount{Bytes: used, Formatted: formatBytes(used)},
+		Remaining: pan.SpaceAmount{Bytes: remaining, Formatted: formatBytes(remaining)},
+	}, nil
+}
+
+// RefreshToken refreshes an expired access token.
+func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (pan.Tokens, error) {
+	status, raw, err := c.request(ctx, http.MethodPost, c.userBase+"/v1/auth/token", "", map[string]string{
+		"client_id":     clientID,
+		"grant_type":    "refresh_token",
+		"refresh_token": refreshToken,
+	})
+	if err != nil {
+		return pan.Tokens{}, err
+	}
+	var result struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		Sub          string `json:"sub"`
+		Error        string `json:"error"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return pan.Tokens{}, domain.E(domain.KindUpstream, "解析 PikPak 刷新令牌响应失败", err)
+		}
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden ||
+		result.Error == "invalid_grant" || result.Error == "invalid_token" {
+		return pan.Tokens{}, pan.ErrUnauthorized
+	}
+	if status == http.StatusTooManyRequests || pan.IsRateLimitMessage(string(raw)) {
+		return pan.Tokens{}, pan.NewRateLimitError("PikPak 刷新令牌请求过于频繁，请稍后再试")
+	}
+	if status < 200 || status >= 300 {
+		return pan.Tokens{}, domain.E(domain.KindUpstream,
+			fmt.Sprintf("PikPak 刷新令牌失败%s", upstreamDetail(raw)), nil)
+	}
+	if result.AccessToken == "" {
+		return pan.Tokens{}, domain.E(domain.KindUpstream, "PikPak 刷新令牌未返回访问令牌", nil)
+	}
+	c.setUserID(result.Sub)
+	nextRefreshToken := result.RefreshToken
+	if nextRefreshToken == "" {
+		nextRefreshToken = refreshToken
+	}
+	return tokensOf(result.AccessToken, nextRefreshToken, result.ExpiresIn), nil
+}
+
+func tokensOf(accessToken, refreshToken string, expiresIn int64) pan.Tokens {
+	tokens := pan.Tokens{AccessToken: accessToken, RefreshToken: refreshToken}
+	if expiresIn > 0 {
+		tokens.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second)
+	}
+	return tokens
+}
+
+type flexInt64 int64
+
+func (value *flexInt64) UnmarshalJSON(data []byte) error {
+	text := strings.Trim(string(data), `"`)
+	if text == "" || text == "null" {
+		*value = 0
+		return nil
+	}
+	number, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return err
+	}
+	*value = flexInt64(number)
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func formatBytes(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB", "PB"}
+	value := float64(bytes)
+	index := 0
+	for value >= 1024 && index < len(units)-1 {
+		value /= 1024
+		index++
+	}
+	if index == 0 {
+		return fmt.Sprintf("%d %s", bytes, units[index])
+	}
+	return fmt.Sprintf("%.1f %s", value, units[index])
+}
+
+type fileWire struct {
+	ID             string    `json:"id"`
+	ParentID       string    `json:"parent_id"`
+	Name           string    `json:"name"`
+	Kind           string    `json:"kind"`
+	Size           flexInt64 `json:"size"`
+	Hash           string    `json:"hash"`
+	WebContentLink string    `json:"web_content_link"`
+	Links          struct {
+		ApplicationOctetStream struct {
+			URL string `json:"url"`
+		} `json:"application/octet-stream"`
+	} `json:"links"`
+	Medias []struct {
+		Link struct {
+			URL string `json:"url"`
+		} `json:"link"`
+		Video struct {
+			Height int `json:"height"`
+		} `json:"video"`
+		ResolutionName string `json:"resolution_name"`
+		IsOrigin       bool   `json:"is_origin"`
+	} `json:"medias"`
+}
+
+func (item fileWire) panFile() pan.File {
+	isDirectory := strings.Contains(item.Kind, "folder")
+	return pan.File{
+		ID:          item.ID,
+		ParentID:    item.ParentID,
+		Name:        item.Name,
+		IsDirectory: isDirectory,
+		Size:        int64(item.Size),
+		PickCode:    item.ID,
+		SHA1:        item.Hash,
+		GCID:        item.Hash,
+	}
+}
+
+type fileListWire struct {
+	Files         []fileWire `json:"files"`
+	NextPageToken string     `json:"next_page_token"`
+}
+
+func (c *Client) List(ctx context.Context, accessToken, directoryID string, offset, limit int) (pan.FilePage, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	files, err := c.listFiles(ctx, accessToken, directoryID)
+	if err != nil {
+		return pan.FilePage{}, err
+	}
+	total := len(files)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	pageFiles := make([]pan.File, end-offset)
+	copy(pageFiles, files[offset:end])
+	return pan.FilePage{
+		Files:   pageFiles,
+		Path:    c.pathFor(directoryID),
+		Total:   total,
+		HasMore: end < total,
+	}, nil
+}
+
+func (c *Client) getFile(ctx context.Context, accessToken, fileID string) (fileWire, error) {
+	var item fileWire
+	if err := c.callAPI(ctx, http.MethodGet, c.apiBase+"/drive/v1/files/"+url.PathEscape(fileID), accessToken, nil, &item); err != nil {
+		return fileWire{}, err
+	}
+	if item.ID == "" {
+		return fileWire{}, domain.E(domain.KindNotFound, "PikPak 文件不存在", nil)
+	}
+	return item, nil
+}
+
+func (c *Client) Info(ctx context.Context, accessToken, fileID string) (pan.FileInfo, error) {
+	item, err := c.getFile(ctx, accessToken, fileID)
+	if err != nil {
+		return pan.FileInfo{}, err
+	}
+	if err := c.ensureDirectory(ctx, accessToken, item.ParentID); err != nil {
+		return pan.FileInfo{}, err
+	}
+	file := item.panFile()
+	return pan.FileInfo{File: file, Path: c.pathFor(file.ParentID)}, nil
+}
+
+func (c *Client) listFiles(ctx context.Context, accessToken, directoryID string) ([]pan.File, error) {
+	if err := c.ensureDirectory(ctx, accessToken, directoryID); err != nil {
+		return nil, err
+	}
+	key := accessToken + "|" + directoryID
+	c.mu.Lock()
+	entry, cached := c.lists[key]
+	c.mu.Unlock()
+	if cached && time.Since(entry.fetchedAt) < listCacheTTL {
+		return entry.files, nil
+	}
+
+	parentID := directoryID
+	if parentID == "0" || parentID == "root" {
+		parentID = ""
+	}
+	files := make([]pan.File, 0)
+	pageToken := ""
+	completed := false
+	for page := 0; page < 1000; page++ {
+		params := url.Values{}
+		if parentID != "" {
+			params.Set("parent_id", parentID)
+		}
+		params.Set("limit", "500")
+		params.Set("thumbnail_size", "SIZE_MEDIUM")
+		params.Set("with_audit", "true")
+		params.Set("filters", `{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}`)
+		if pageToken != "" {
+			params.Set("page_token", pageToken)
+		}
+		var result fileListWire
+		if err := c.callAPI(ctx, http.MethodGet, c.apiBase+"/drive/v1/files?"+params.Encode(), accessToken, nil, &result); err != nil {
+			return nil, err
+		}
+		for _, item := range result.Files {
+			file := item.panFile()
+			files = append(files, file)
+			if file.IsDirectory {
+				c.rememberDirectory(file.ID, file.ParentID, file.Name)
+			}
+		}
+		if result.NextPageToken == "" {
+			completed = true
+			break
+		}
+		if result.NextPageToken == pageToken {
+			return nil, domain.E(domain.KindUpstream, "PikPak 文件列表分页异常", nil)
+		}
+		pageToken = result.NextPageToken
+	}
+	if !completed {
+		return nil, domain.E(domain.KindUpstream, "PikPak 文件列表分页过多", nil)
+	}
+
+	c.mu.Lock()
+	c.lists[key] = listCacheEntry{files: files, fetchedAt: time.Now()}
+	c.mu.Unlock()
+	return files, nil
+}
+
+func (c *Client) ensureDirectory(ctx context.Context, accessToken, directoryID string) error {
+	if directoryID == "" || directoryID == "0" || directoryID == "root" {
+		return nil
+	}
+	c.mu.Lock()
+	_, nameKnown := c.dirNames[directoryID]
+	_, parentKnown := c.dirParents[directoryID]
+	c.mu.Unlock()
+	if nameKnown && parentKnown {
+		return nil
+	}
+	var item fileWire
+	if err := c.callAPI(ctx, http.MethodGet, c.apiBase+"/drive/v1/files/"+url.PathEscape(directoryID), accessToken, nil, &item); err != nil {
+		return err
+	}
+	if item.ID == "" {
+		return domain.E(domain.KindNotFound, "PikPak 目录不存在", nil)
+	}
+	if !strings.Contains(item.Kind, "folder") {
+		return domain.E(domain.KindInvalid, "PikPak 目标不是目录", nil)
+	}
+	c.rememberDirectory(item.ID, item.ParentID, item.Name)
+	return c.ensureDirectory(ctx, accessToken, item.ParentID)
+}
+
+func (c *Client) rememberDirectory(id, parentID, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirNames[id] = name
+	c.dirParents[id] = parentID
+}
+
+func (c *Client) pathFor(directoryID string) []pan.Directory {
+	root := pan.Directory{ID: "0", Name: "PikPak"}
+	if directoryID == "" || directoryID == "0" || directoryID == "root" {
+		return []pan.Directory{root}
+	}
+	chain := make([]pan.Directory, 0, 4)
+	current := directoryID
+	for depth := 0; depth < 32 && current != "" && current != "0" && current != "root"; depth++ {
+		c.mu.Lock()
+		name := c.dirNames[current]
+		parent := c.dirParents[current]
+		c.mu.Unlock()
+		if name == "" {
+			name = "PikPak"
+		}
+		chain = append([]pan.Directory{{ID: current, Name: name}}, chain...)
+		current = parent
+	}
+	return append([]pan.Directory{root}, chain...)
+}
+
+// The remaining methods complete drive.Client. PikPak file operations are a
+// later change; login and account binding deliberately stop here for now.
+
+func (c *Client) BeginLogin(context.Context) (*pan.Login, error) {
+	return nil, domain.E(domain.KindInvalid, "PikPak 使用扫码登录", nil)
+}
+
+func (c *Client) LoginStatus(context.Context, *pan.Login) (pan.LoginState, error) {
+	return pan.LoginExpired, domain.E(domain.KindInvalid, "PikPak 使用扫码登录", nil)
+}
+
+func (c *Client) ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error) {
+	return pan.Tokens{}, domain.E(domain.KindInvalid, "PikPak 使用扫码登录", nil)
+}
+
+func (c *Client) ReadMetadata(ctx context.Context, accessToken, pickCode string, limit int64) ([]byte, error) {
+	address, err := c.DownloadURL(ctx, accessToken, pickCode, "")
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 2 << 20
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("range", fmt.Sprintf("bytes=0-%d", limit-1))
+	req.Header.Set("user-agent", pan.MediaUserAgent)
+	resp, err := c.media.Do(req)
+	if err != nil {
+		return nil, domain.E(domain.KindUpstream, "读取 PikPak 文件失败", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return nil, domain.E(domain.KindUpstream, fmt.Sprintf("读取 PikPak 文件返回 HTTP %d", resp.StatusCode), nil)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return nil, domain.E(domain.KindUpstream, "读取 PikPak 文件内容失败", err)
+	}
+	return body, nil
+}
+
+func (c *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID string) (string, error) {
+	hash, ok := pikpakMagnetHash(uri)
+	if !ok {
+		return "", domain.E(domain.KindInvalid, "不是有效的磁力链", nil)
+	}
+	if directoryID == "0" {
+		directoryID = ""
+	}
+	body := map[string]any{
+		"kind":        "drive#file",
+		"name":        "",
+		"parent_id":   directoryID,
+		"upload_type": "UPLOAD_TYPE_URL",
+		"url":         map[string]string{"url": uri},
+		"folder_type": "DOWNLOAD",
+	}
+	if directoryID != "" {
+		body["folder_type"] = ""
+	}
+	var result struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+		File struct {
+			ID string `json:"id"`
+		} `json:"file"`
+	}
+	if err := c.callAPI(ctx, http.MethodPost, c.apiBase+"/drive/v1/files", accessToken, body, &result); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "exist") {
+			return "", pan.ErrOfflineExists
+		}
+		return "", err
+	}
+	if result.Task.ID == "" && result.File.ID == "" {
+		return "", domain.E(domain.KindUpstream, "PikPak 未返回离线任务", nil)
+	}
+	return hash, nil
+}
+
+func (c *Client) RemoveOffline(ctx context.Context, accessToken, hash string) error {
+	tasks, err := c.offlineTasks(ctx, accessToken)
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if !strings.EqualFold(task.Hash, hash) {
+			continue
+		}
+		params := url.Values{}
+		params.Set("task_ids", task.ID)
+		params.Set("delete_files", "false")
+		return c.callAPI(ctx, http.MethodDelete, c.apiBase+"/drive/v1/tasks?"+params.Encode(), accessToken, nil, nil)
+	}
+	return nil
+}
+
+func (c *Client) OfflineTasks(ctx context.Context, accessToken string, page int) (pan.OfflinePage, error) {
+	if page > 1 {
+		return pan.OfflinePage{PageCount: 1}, nil
+	}
+	tasks, err := c.offlineTasks(ctx, accessToken)
+	if err != nil {
+		return pan.OfflinePage{}, err
+	}
+	result := pan.OfflinePage{PageCount: 1, Tasks: make([]pan.OfflineTask, 0, len(tasks))}
+	for _, task := range tasks {
+		if task.Hash == "" {
+			continue
+		}
+		result.Tasks = append(result.Tasks, pan.OfflineTask{
+			Hash:        task.Hash,
+			Status:      task.Status,
+			Progress:    task.Progress,
+			RawProgress: float64(task.Progress),
+			FileID:      task.FileID,
+			DirectoryID: task.DirectoryID,
+		})
+	}
+	return result, nil
+}
+
+type pikpakOfflineTask struct {
+	ID          string
+	Hash        string
+	Status      int
+	Progress    int
+	FileID      string
+	DirectoryID string
+}
+
+func (c *Client) offlineTasks(ctx context.Context, accessToken string) ([]pikpakOfflineTask, error) {
+	var all []pikpakOfflineTask
+	pageToken := ""
+	for page := 0; page < 1000; page++ {
+		params := url.Values{}
+		params.Set("type", "offline")
+		params.Set("limit", "100")
+		params.Set("thumbnail_size", "SIZE_SMALL")
+		params.Set("with", "reference_resource")
+		params.Set("filters", `{"phase":{"in":"PHASE_TYPE_RUNNING,PHASE_TYPE_PENDING,PHASE_TYPE_COMPLETE,PHASE_TYPE_ERROR"}}`)
+		if pageToken != "" {
+			params.Set("page_token", pageToken)
+		}
+		var result struct {
+			Tasks []struct {
+				ID       string `json:"id"`
+				Phase    string `json:"phase"`
+				Progress int    `json:"progress"`
+				FileID   string `json:"file_id"`
+				Params   struct {
+					URL string `json:"url"`
+				} `json:"params"`
+				ReferenceResource struct {
+					ParentID string `json:"parent_id"`
+				} `json:"reference_resource"`
+			} `json:"tasks"`
+			NextPageToken string `json:"next_page_token"`
+		}
+		if err := c.callAPI(ctx, http.MethodGet, c.apiBase+"/drive/v1/tasks?"+params.Encode(), accessToken, nil, &result); err != nil {
+			return nil, err
+		}
+		for _, item := range result.Tasks {
+			hash, _ := pikpakMagnetHash(item.Params.URL)
+			all = append(all, pikpakOfflineTask{
+				ID: item.ID, Hash: hash, Status: offlineStatus(item.Phase),
+				Progress: clampPercent(item.Progress), FileID: item.FileID,
+				DirectoryID: item.ReferenceResource.ParentID,
+			})
+		}
+		if result.NextPageToken == "" {
+			break
+		}
+		if result.NextPageToken == pageToken {
+			return nil, domain.E(domain.KindUpstream, "PikPak 离线任务分页异常", nil)
+		}
+		pageToken = result.NextPageToken
+	}
+	return all, nil
+}
+
+func offlineStatus(phase string) int {
+	switch phase {
+	case "PHASE_TYPE_PENDING":
+		return pan.OfflineStatusWaiting
+	case "PHASE_TYPE_RUNNING":
+		return pan.OfflineStatusRunning
+	case "PHASE_TYPE_COMPLETE":
+		return pan.OfflineStatusDone
+	default:
+		return pan.OfflineStatusFailed
+	}
+}
+
+func clampPercent(progress int) int {
+	if progress < 0 {
+		return 0
+	}
+	if progress > 100 {
+		return 100
+	}
+	return progress
+}
+
+func pikpakMagnetHash(raw string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	index := strings.Index(lower, "btih:")
+	if index < 0 {
+		return "", false
+	}
+	hash := lower[index+len("btih:"):]
+	if end := strings.IndexAny(hash, "&?#"); end >= 0 {
+		hash = hash[:end]
+	}
+	if len(hash) != 40 {
+		return "", false
+	}
+	for _, char := range hash {
+		if char < '0' || char > '9' && char < 'a' || char > 'f' {
+			return "", false
+		}
+	}
+	return strings.ToUpper(hash), true
+}
+
+func (c *Client) PlayURL(ctx context.Context, accessToken, pickCode, _ string) ([]pan.PlaySource, error) {
+	item, err := c.getFile(ctx, accessToken, pickCode)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]pan.PlaySource, 0, len(item.Medias))
+	for _, media := range item.Medias {
+		if media.Link.URL == "" || media.Video.Height <= 0 {
+			continue
+		}
+		sources = append(sources, pan.PlaySource{
+			URL:        media.Link.URL,
+			Height:     media.Video.Height,
+			Definition: media.Video.Height,
+		})
+	}
+	if len(sources) == 0 {
+		return nil, pan.ErrTranscodeUnavailable
+	}
+	return sources, nil
+}
+
+func (c *Client) DownloadURL(ctx context.Context, accessToken, pickCode, _ string) (string, error) {
+	item, err := c.getFile(ctx, accessToken, pickCode)
+	if err != nil {
+		return "", err
+	}
+	address := item.WebContentLink
+	if address == "" {
+		address = item.Links.ApplicationOctetStream.URL
+	}
+	if address == "" {
+		for _, media := range item.Medias {
+			if media.Link.URL != "" {
+				address = media.Link.URL
+				break
+			}
+		}
+	}
+	if address == "" {
+		return "", pan.ErrDownloadUnavailable
+	}
+	return address, nil
+}
+
+func (c *Client) OpenMedia(ctx context.Context, method, address string, headers http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	for key, values := range headers {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	if req.Header.Get("user-agent") == "" {
+		req.Header.Set("user-agent", pan.MediaUserAgent)
+	}
+	return c.media.Do(req)
+}

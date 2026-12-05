@@ -331,3 +331,85 @@ func TestDataCleanupRetainsArtworkWhenCoverFinishesBetweenReferenceQueries(t *te
 		})
 	}
 }
+
+func TestDataCleanupReadsArtworkReferencesInBatches(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	firstFilmPage := dataArtwork(t, service, 100)
+	service.db.Movie.Create().SetCode("BATCH-000").
+		SetCover(firstFilmPage.Thumbnail).SetPoster(firstFilmPage.Poster).
+		SetFanarts([]string{firstFilmPage.Fanart}).ExecX(ctx)
+	films := make([]*ent.MovieCreate, 0, artworkReferenceBatchSize-1)
+	for index := 0; index < artworkReferenceBatchSize-1; index++ {
+		films = append(films, service.db.Movie.Create().SetCode(fmt.Sprintf("BATCH-%03d", index+1)))
+	}
+	service.db.Movie.CreateBulk(films...).ExecX(ctx)
+	lastFilmPage := dataArtwork(t, service, 110)
+	service.db.Movie.Create().SetCode("BATCH-LAST").
+		SetCover(lastFilmPage.Thumbnail).SetPoster(lastFilmPage.Poster).
+		SetFanarts([]string{lastFilmPage.Fanart}).ExecX(ctx)
+
+	jobs := make([]*ent.TaskCreate, 0, artworkReferenceBatchSize)
+	for index := 0; index < artworkReferenceBatchSize; index++ {
+		jobs = append(jobs, service.db.Task.Create().SetType("scrape").SetStatus(task.StatusQueued))
+	}
+	service.db.Task.CreateBulk(jobs...).ExecX(ctx)
+	lastTaskPage := dataArtwork(t, service, 120)
+	payload, err := tasks.EncodePayload(scrape.Payload{Artwork: &lastTaskPage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.db.Task.Create().SetType("scrape").SetStatus(task.StatusQueued).SetPayload(payload).ExecX(ctx)
+
+	if _, err := service.ClearCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, artwork := range []mediaimage.Artwork{firstFilmPage, lastFilmPage, lastTaskPage} {
+		for _, url := range artworkURLs(artwork) {
+			if _, err := service.images.ReadURL(url); err != nil {
+				t.Fatalf("cleanup dropped artwork from a later reference page: %s %v", url, err)
+			}
+		}
+	}
+}
+
+func TestPruneTasksDeletesOnlyOldFinishedScrapes(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	old := time.Now().AddDate(0, 0, -31)
+	recent := time.Now().AddDate(0, 0, -1)
+	create := func(kind string, status task.Status, updated time.Time) *ent.Task {
+		t.Helper()
+		record, err := service.db.Task.Create().SetType(kind).SetStatus(status).SetUpdatedAt(updated).Save(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	create(tasks.KindScrape.String(), task.StatusDone, old)
+	create(tasks.KindScrape.String(), task.StatusFailed, old)
+	recentScrape := create(tasks.KindScrape.String(), task.StatusDone, recent)
+	oldQueued := create(tasks.KindScrape.String(), task.StatusQueued, old)
+	oldRunning := create(tasks.KindScrape.String(), task.StatusRunning, old)
+	// Scan tasks outlive their completion: offline downloads, task grouping and
+	// pending export cleanup reference them.
+	oldScan := create(tasks.KindScan.String(), task.StatusDone, old)
+
+	removed, err := service.PruneTasks(ctx, time.Now().AddDate(0, 0, -30))
+	if err != nil || removed != 2 {
+		t.Fatalf("removed = %d, err = %v; want 2", removed, err)
+	}
+	remaining, err := service.db.Task.Query().IDs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]bool{recentScrape.ID: true, oldQueued.ID: true, oldRunning.ID: true, oldScan.ID: true}
+	if len(remaining) != len(want) {
+		t.Fatalf("remaining tasks = %v, want %v", remaining, want)
+	}
+	for _, id := range remaining {
+		if !want[id] {
+			t.Fatalf("task %d should not survive pruning", id)
+		}
+	}
+}

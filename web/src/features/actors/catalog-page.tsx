@@ -1,23 +1,14 @@
-import { Link } from '@tanstack/react-router'
 import { ACTOR_PAGE_SIZE, useActorCatalog, type ActorFollowFilter } from '@/api/actors'
-import { imageURL } from '@/api/client'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { ListPagination } from '@/components/list-pagination'
+import { OptionSelect } from '@/components/option-select'
 import { PageHeader } from '@/components/page-header'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue
-} from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useDebouncedSearch } from '@/hooks/use-debounced-search'
+import { ActorCard } from './actor-card'
 
 const FOLLOW_OPTIONS = [
   { value: 'all', label: '全部状态' },
@@ -46,7 +37,7 @@ export function ActorsCatalogPage({
 
   return (
     <AppPage>
-      <PageHeader title="演员" description="按演员浏览作品" />
+      <PageHeader title="演员" description="浏览演员详细信息" />
       <div className="flex flex-wrap items-center gap-2">
         <Input
           aria-label="搜索演员名称"
@@ -55,38 +46,36 @@ export function ActorsCatalogPage({
           value={query}
           onChange={event => setQuery(event.target.value)}
         />
-        <Select
-          items={FOLLOW_OPTIONS}
+        <OptionSelect
+          className="w-36"
+          align="start"
           value={follow ?? 'all'}
-          onValueChange={next =>
+          options={FOLLOW_OPTIONS}
+          onChange={next =>
             onSearchChange({
               q: q?.trim() || undefined,
-              follow: next === 'all' ? undefined : (next as ActorFollowFilter),
+              follow: next === 'all' ? undefined : next,
               page: undefined
             })
           }
-        >
-          <SelectTrigger className="w-36">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align="start">
-            <SelectGroup>
-              {FOLLOW_OPTIONS.map(option => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
+        />
       </div>
       {catalog.isPending ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {Array.from({ length: 10 }).map((_, index) => (
-            <div key={index} className="flex flex-col items-center gap-2 p-3">
-              <Skeleton className="size-32 rounded-full" />
-              <Skeleton className="h-4 w-20" />
-              <Skeleton className="h-3 w-12" />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+          {Array.from({ length: ACTOR_PAGE_SIZE }).map((_, index) => (
+            <div key={index} className="flex flex-col gap-3 rounded-2xl border p-4">
+              <div className="flex items-start justify-between gap-2">
+                <Skeleton className="size-16 shrink-0 rounded-full" />
+                <Skeleton className="h-8 w-20 rounded-full" />
+              </div>
+              <div className="flex flex-col gap-2">
+                <Skeleton className="h-4 w-24" />
+                <Skeleton className="h-3 w-16" />
+                <div className="flex gap-1">
+                  <Skeleton className="h-5 w-12 rounded-full" />
+                  <Skeleton className="h-5 w-14 rounded-full" />
+                </div>
+              </div>
             </div>
           ))}
         </div>
@@ -100,25 +89,9 @@ export function ActorsCatalogPage({
         <EmptyState title="没有匹配的演员" />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
             {items.map(actor => (
-              <Link
-                key={actor.key}
-                to="/actors/$key"
-                params={{ key: actor.key }}
-                className="group flex flex-col items-center gap-2 rounded-2xl p-3 text-center transition-colors hover:bg-muted"
-              >
-                <Avatar className="size-32">
-                  <AvatarImage
-                    src={actor.avatar ? imageURL(actor.avatar) : undefined}
-                    alt={actor.name}
-                    loading="eager"
-                  />
-                  <AvatarFallback>{actor.name.slice(0, 1)}</AvatarFallback>
-                </Avatar>
-                <span className="line-clamp-1 text-sm font-medium">{actor.name}</span>
-                <span className="text-xs text-muted-foreground">{actor.movie_count} 部</span>
-              </Link>
+              <ActorCard key={actor.key} actor={actor} />
             ))}
           </div>
           <ListPagination

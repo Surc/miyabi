@@ -3,8 +3,10 @@ package library
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,12 +113,12 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	if page.Source == nil || *page.Source != payload.Source || page.Total != 2 || page.HasMore || len(page.Movies) != 2 {
 		t.Fatalf("library statistics escaped the mounted source: %#v", page)
 	}
-	// One file query counts the scoped movies and one derives the source,
-	// subtitle, uncensored and cracked badges; a single subtitle query covers
-	// sidecar subtitle names. All are batched per page, so the count is constant
-	// regardless of the number of cards. Mounts and scope come from one
-	// PanAccount query per page, never a per-card read.
-	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.FileQuery": 2, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 1, "*ent.ActorQuery": 1}
+	// One movie query counts the scoped movies and one lists the page; one file
+	// query derives the source, subtitle, uncensored and cracked badges; a single
+	// subtitle query covers sidecar subtitle names. All are batched per page, so
+	// the count is constant regardless of the number of cards. Mounts and scope
+	// come from one PanAccount query per page, never a per-card read.
+	wantQueries := map[string]int{"*ent.PanAccountQuery": 1, "*ent.FileQuery": 1, "*ent.SubtitleQuery": 1, "*ent.WatchHistoryQuery": 1, "*ent.MovieQuery": 2, "*ent.ActorQuery": 1}
 	if !reflect.DeepEqual(queries, wantQueries) {
 		t.Fatalf("library cards made redundant queries: %#v", queries)
 	}
@@ -165,8 +167,8 @@ func TestLibraryPageLoadsCardMetadataWithScopedCounts(t *testing.T) {
 	if err != nil || len(second.Movies) != 1 || second.HasMore || first.Movies[0].ID == second.Movies[0].ID {
 		t.Fatalf("second page: %#v, %v", second, err)
 	}
-	if beyond, err := lib.Movies(ctx, 3, 1); err != nil || beyond.Movies == nil || len(beyond.Movies) != 0 || beyond.HasMore {
-		t.Fatalf("out-of-range page: %#v, %v", beyond, err)
+	if beyond, err := lib.Movies(ctx, 3, 1); err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.HasMore {
+		t.Fatalf("out-of-range page was not clamped: %#v, %v", beyond, err)
 	}
 }
 
@@ -194,10 +196,9 @@ func TestLibraryListingReusesTheRecentTotalCount(t *testing.T) {
 			t.Fatalf("attempt %d: %+v err=%v", attempt, page, err)
 		}
 	}
-	// The first page counts the scoped movies and derives the badges; the
-	// second reuses the cached total and only reads the card files.
-	if fileQueries != 3 {
-		t.Fatalf("expected 3 file queries across two pages, got %d", fileQueries)
+	// Both pages read the card files once; the second reuses the cached total.
+	if fileQueries != 2 {
+		t.Fatalf("expected 2 file queries across two pages, got %d", fileQueries)
 	}
 }
 
@@ -214,7 +215,7 @@ func TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder(t *testing.T) {
 	}
 	seen := make(map[int]bool)
 	previousID := 0
-	for pageNumber, count := range []int{20, 1, 0} {
+	for pageNumber, count := range []int{20, 1} {
 		page, err := lib.Movies(ctx, pageNumber+1, 20)
 		if err != nil {
 			t.Fatal(err)
@@ -228,6 +229,10 @@ func TestLibraryPagesContainTwentyDistinctMoviesAndTheRemainder(t *testing.T) {
 			}
 			seen[film.ID], previousID = true, film.ID
 		}
+	}
+	beyond, err := lib.Movies(ctx, 3, 20)
+	if err != nil || beyond.Page != 2 || len(beyond.Movies) != 1 || beyond.HasMore {
+		t.Fatalf("out-of-range page was not clamped: %#v, %v", beyond, err)
 	}
 	if len(seen) != 21 {
 		t.Fatalf("pagination omitted movies: %d", len(seen))
@@ -399,9 +404,16 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	if err != nil || keyword.Total != 1 || keyword.Movies[0].ID != m2 {
 		t.Fatalf("keyword filter: %+v err=%v", keyword, err)
 	}
+	byCode, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Query: "brw-002"})
+	if err != nil || byCode.Total != 1 || byCode.Movies[0].ID != m2 {
+		t.Fatalf("keyword by code: %+v err=%v", byCode, err)
+	}
+	// The keyword matches a movie's code or title only. "X actor" belongs to
+	// BRW-001, but neither its code nor its title "Alpha" contains the keyword,
+	// so it must not show up as a movie match.
 	byActorName, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Query: "x actor"})
-	if err != nil || byActorName.Total != 1 || byActorName.Movies[0].ID != m1 {
-		t.Fatalf("keyword by actor name: %+v err=%v", byActorName, err)
+	if err != nil || byActorName.Total != 0 || len(byActorName.Movies) != 0 {
+		t.Fatalf("keyword must not match actor names: %+v err=%v", byActorName, err)
 	}
 
 	rated, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20, Sort: "rating"})
@@ -549,5 +561,71 @@ func TestLibraryMatchingMovies(t *testing.T) {
 	}
 	if !found1 || !found2 {
 		t.Fatalf("expected matches for film1 and film2, got %+v", matches)
+	}
+}
+
+func TestLibraryReadsSurfaceSourceLookupErrors(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	sourceErr := errors.New("sources unavailable")
+	lib.sources = func(context.Context) ([]domain.LibrarySource, error) {
+		return nil, sourceErr
+	}
+	ctx := t.Context()
+	if _, err := lib.Movies(ctx, 1, 20); !errors.Is(err, sourceErr) {
+		t.Errorf("Movies error = %v, want %v", err, sourceErr)
+	}
+	if _, err := lib.BrowseMovies(ctx, BrowseFilter{Page: 1, Limit: 20}); err == nil {
+		t.Error("BrowseMovies ignored the failed source lookup")
+	}
+	if _, err := lib.TopRated(ctx, 12); err == nil {
+		t.Error("TopRated ignored the failed source lookup")
+	}
+	if _, err := lib.FilterOptions(ctx); err == nil {
+		t.Error("FilterOptions ignored the failed source lookup")
+	}
+	if _, err := lib.PendingCount(ctx); err == nil {
+		t.Error("PendingCount ignored the failed source lookup")
+	}
+	if _, err := lib.MatchingMovies(ctx, []string{"ABP-001"}); err == nil {
+		t.Error("MatchingMovies ignored the failed source lookup")
+	}
+	if _, err := lib.Movie(ctx, 1); !errors.Is(err, sourceErr) {
+		t.Errorf("Movie error = %v, want %v", err, sourceErr)
+	}
+	if _, _, _, err := lib.RescrapeFailed(ctx); err == nil {
+		t.Error("RescrapeFailed ignored the failed source lookup")
+	}
+	if _, err := lib.FailedRescrapeCount(ctx); err == nil {
+		t.Error("FailedRescrapeCount ignored the failed source lookup")
+	}
+}
+
+func TestLibraryReadsSurfaceMountLookupErrors(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	ctx := t.Context()
+	if _, err := lib.database.ExecContext(ctx, "DROP TABLE pan_accounts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Movies(ctx, 1, 20); err == nil || !strings.Contains(err.Error(), "load mounted sources") {
+		t.Errorf("Movies error = %v, want mount lookup failure", err)
+	}
+	if _, err := lib.Movie(ctx, 1); err == nil || !strings.Contains(err.Error(), "load mounted sources") {
+		t.Errorf("Movie error = %v, want mount lookup failure", err)
+	}
+}
+
+func TestFilterOptionsSurfacesMovieQueryErrors(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	failure := errors.New("filter value query failed")
+	lib.database.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+			if _, ok := query.(*ent.MovieQuery); ok {
+				return nil, failure
+			}
+			return next.Query(ctx, query)
+		})
+	}))
+	if _, err := lib.FilterOptions(t.Context()); !errors.Is(err, failure) {
+		t.Fatalf("FilterOptions error = %v, want %v", err, failure)
 	}
 }

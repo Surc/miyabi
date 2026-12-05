@@ -42,6 +42,7 @@ type Service struct {
 type Dependencies struct {
 	GFriends          *gfriends.Client
 	Media             MediaFetcher
+	Avatars           AvatarResolver
 	ExportManager     *export.Manager
 	ScheduleLocalScan func(context.Context) error
 }
@@ -76,7 +77,7 @@ func NewService(ctx context.Context, db *ent.Client, initial Config, deps Depend
 		exportMgr:         deps.ExportManager,
 		scheduleLocalScan: deps.ScheduleLocalScan,
 	}
-	s.actors = newActorSync(db, s.client, s.currentConfig, deps.GFriends, deps.Media)
+	s.actors = newActorSync(db, s.client, s.currentConfig, deps.GFriends, deps.Media, deps.Avatars)
 	if s.exportMgr != nil {
 		cfgExport := s.exportMgr.Config()
 		cfgExport.EmbyDir, cfgExport.PublicURL = cfg.LocalDir, cfg.PublicURL

@@ -93,10 +93,12 @@ func TestDiagnosticsUseActualProxyAndKeepConnectStatus(t *testing.T) {
 	}{{first, 407}, {second, 403}} {
 		address, _ := url.Parse(step.server.URL)
 		address.User = url.UserPassword("proxy-user", "proxy-secret")
-		if err := manager.Update(netx.ProxyConfig{Enabled: true, URL: address.String()}); err != nil {
+		config, parsed, err := netx.Normalize(netx.ProxyConfig{Enabled: true, URL: address.String()})
+		if err != nil {
 			t.Fatal(err)
 		}
-		_, err := c.Lookup(t.Context(), "ABP-123")
+		manager.Apply(config, parsed)
+		_, err = c.Lookup(t.Context(), "ABP-123")
 		d := requireDiagnostic(t, err, "search", "proxy_http", "connect_rejected")
 		if d.request.ProxyStatus != step.status || d.request.Status != 0 || d.request.Proxy != step.server.URL {
 			t.Fatalf("CONNECT confused with origin or stale proxy: %+v", d.request)

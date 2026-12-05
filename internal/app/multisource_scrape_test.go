@@ -37,6 +37,22 @@ func (s *workflowSource) ID() string {
 	return "fixture"
 }
 func (*workflowSource) Supports(string) bool { return true }
+func (s *workflowSource) Policy() metadata.SourcePolicy {
+	p := metadata.DefaultSourcePolicy()
+	switch s.ID() {
+	case "fanza":
+		p.Order, p.Supplemental = -3, false
+	case "avwho":
+		p.Order, p.Timeout = -2, 12*time.Second
+	case "javdb":
+		p.Order, p.Timeout, p.Supplemental, p.PlotFallback = -1, 8*time.Second, false, true
+	case "avmoo":
+		p.Timeout = 12 * time.Second
+	case "freejavbt":
+		p.Order = 1
+	}
+	return p
+}
 func (s *workflowSource) Fetch(_ context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	code := ref.Code
 	s.queries++
@@ -265,7 +281,7 @@ func TestJavDBMetadataAndArtworkCheckpointSurvivePublishFailure(t *testing.T) {
 		t.Fatalf("catalogue metadata lost during publish: %+v", record)
 	}
 	detail, err := f.library.Movie(t.Context(), record.ID)
-	if err != nil || len(detail.PreviewImages) != 2 || detail.Tags[0].Provider != "fanza" {
+	if err != nil || len(detail.PreviewImages) != 1 || detail.Tags[0].Provider != "fanza" {
 		t.Fatalf("saved detail lost previews or searchable tags: %+v %v", detail, err)
 	}
 	if primary.queries != 1 || fallback.queries != 1 || primary.images != 1 || fallback.images != 1 || len(f.catalogue.calls) != 0 {

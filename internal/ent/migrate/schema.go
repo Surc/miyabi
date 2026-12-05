@@ -53,7 +53,7 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "alias", Type: field.TypeString},
 		{Name: "normalized", Type: field.TypeString},
-		{Name: "actor_profile_aliases", Type: field.TypeInt, Nullable: true},
+		{Name: "actor_profile_aliases", Type: field.TypeInt},
 	}
 	// ActorAliasTable holds the schema information for the "actor_alias" table.
 	ActorAliasTable = &schema.Table{
@@ -65,14 +65,14 @@ var (
 				Symbol:     "actor_alias_actor_profiles_aliases",
 				Columns:    []*schema.Column{ActorAliasColumns[5]},
 				RefColumns: []*schema.Column{ActorProfilesColumns[0]},
-				OnDelete:   schema.SetNull,
+				OnDelete:   schema.Cascade,
 			},
 		},
 		Indexes: []*schema.Index{
 			{
-				Name:    "actoralias_normalized",
-				Unique:  false,
-				Columns: []*schema.Column{ActorAliasColumns[4]},
+				Name:    "actoralias_normalized_actor_profile_aliases",
+				Unique:  true,
+				Columns: []*schema.Column{ActorAliasColumns[4], ActorAliasColumns[5]},
 			},
 		},
 	}
@@ -124,6 +124,8 @@ var (
 		{Name: "source_url", Type: field.TypeString, Nullable: true},
 		{Name: "source_urls", Type: field.TypeJSON, Nullable: true},
 		{Name: "enriched_at", Type: field.TypeTime, Nullable: true},
+		{Name: "enriched_providers", Type: field.TypeString, Default: ""},
+		{Name: "enrich_retry_at", Type: field.TypeTime, Nullable: true},
 	}
 	// ActorProfilesTable holds the schema information for the "actor_profiles" table.
 	ActorProfilesTable = &schema.Table{
@@ -161,6 +163,7 @@ var (
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "file_id", Type: field.TypeString, Unique: true},
+		{Name: "is_folder", Type: field.TypeBool, Default: false},
 		{Name: "pick_code", Type: field.TypeString, Default: ""},
 		{Name: "sha1", Type: field.TypeString, Default: ""},
 		{Name: "name", Type: field.TypeString},
@@ -182,7 +185,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "files_movies_files",
-				Columns:    []*schema.Column{FilesColumns[15]},
+				Columns:    []*schema.Column{FilesColumns[16]},
 				RefColumns: []*schema.Column{MoviesColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
@@ -191,12 +194,12 @@ var (
 			{
 				Name:    "file_account_id_root_id_scan_id",
 				Unique:  false,
-				Columns: []*schema.Column{FilesColumns[9], FilesColumns[10], FilesColumns[13]},
+				Columns: []*schema.Column{FilesColumns[10], FilesColumns[11], FilesColumns[14]},
 			},
 			{
 				Name:    "file_movie_files_account_id_root_id",
 				Unique:  false,
-				Columns: []*schema.Column{FilesColumns[15], FilesColumns[9], FilesColumns[10]},
+				Columns: []*schema.Column{FilesColumns[16], FilesColumns[10], FilesColumns[11]},
 			},
 		},
 	}
@@ -307,6 +310,21 @@ var (
 				Name:    "movie_rating10_id",
 				Unique:  false,
 				Columns: []*schema.Column{MoviesColumns[17], MoviesColumns[0]},
+			},
+			{
+				Name:    "movie_scrape_status",
+				Unique:  false,
+				Columns: []*schema.Column{MoviesColumns[23]},
+			},
+			{
+				Name:    "movie_maker_name",
+				Unique:  false,
+				Columns: []*schema.Column{MoviesColumns[13]},
+			},
+			{
+				Name:    "movie_series_name",
+				Unique:  false,
+				Columns: []*schema.Column{MoviesColumns[15]},
 			},
 		},
 	}
@@ -572,23 +590,31 @@ var (
 	// WatchHistoriesColumns holds the columns for the "watch_histories" table.
 	WatchHistoriesColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
-		{Name: "movie_id", Type: field.TypeInt, Unique: true},
 		{Name: "file_id", Type: field.TypeString, Default: ""},
 		{Name: "position", Type: field.TypeFloat64, Default: 0},
 		{Name: "duration", Type: field.TypeFloat64, Default: 0},
 		{Name: "settings", Type: field.TypeJSON, Nullable: true},
 		{Name: "watched_at", Type: field.TypeTime},
+		{Name: "movie_id", Type: field.TypeInt, Unique: true},
 	}
 	// WatchHistoriesTable holds the schema information for the "watch_histories" table.
 	WatchHistoriesTable = &schema.Table{
 		Name:       "watch_histories",
 		Columns:    WatchHistoriesColumns,
 		PrimaryKey: []*schema.Column{WatchHistoriesColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "watch_histories_movies_watch_history",
+				Columns:    []*schema.Column{WatchHistoriesColumns[6]},
+				RefColumns: []*schema.Column{MoviesColumns[0]},
+				OnDelete:   schema.Cascade,
+			},
+		},
 		Indexes: []*schema.Index{
 			{
 				Name:    "watchhistory_watched_at_id",
 				Unique:  false,
-				Columns: []*schema.Column{WatchHistoriesColumns[6], WatchHistoriesColumns[0]},
+				Columns: []*schema.Column{WatchHistoriesColumns[5], WatchHistoriesColumns[0]},
 			},
 		},
 	}
@@ -675,6 +701,7 @@ func init() {
 	FilesTable.ForeignKeys[0].RefTable = MoviesTable
 	LocalScanEntriesTable.ForeignKeys[0].RefTable = FilesTable
 	SubtitlesTable.ForeignKeys[0].RefTable = MoviesTable
+	WatchHistoriesTable.ForeignKeys[0].RefTable = MoviesTable
 	MovieActorsTable.ForeignKeys[0].RefTable = MoviesTable
 	MovieActorsTable.ForeignKeys[1].RefTable = ActorsTable
 	MovieTagsTable.ForeignKeys[0].RefTable = MoviesTable

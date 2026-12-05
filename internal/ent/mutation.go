@@ -2202,42 +2202,44 @@ func (m *ActorImageMutation) ResetEdge(name string) error {
 // ActorProfileMutation represents an operation that mutates the ActorProfile nodes in the graph.
 type ActorProfileMutation struct {
 	config
-	op             Op
-	typ            string
-	id             *int
-	created_at     *time.Time
-	updated_at     *time.Time
-	match_key      *string
-	name           *string
-	gender         *actorprofile.Gender
-	avatar         *string
-	summary        *string
-	birthday       *string
-	height         *int
-	addheight      *int
-	cup_size       *string
-	measurements   *string
-	blood_type     *string
-	nationality    *string
-	hobby          *string
-	skill          *string
-	debut_date     *string
-	source_url     *string
-	source_urls    *map[string]string
-	enriched_at    *time.Time
-	clearedFields  map[string]struct{}
-	sources        map[int]struct{}
-	removedsources map[int]struct{}
-	clearedsources bool
-	aliases        map[int]struct{}
-	removedaliases map[int]struct{}
-	clearedaliases bool
-	images         map[int]struct{}
-	removedimages  map[int]struct{}
-	clearedimages  bool
-	done           bool
-	oldValue       func(context.Context) (*ActorProfile, error)
-	predicates     []predicate.ActorProfile
+	op                 Op
+	typ                string
+	id                 *int
+	created_at         *time.Time
+	updated_at         *time.Time
+	match_key          *string
+	name               *string
+	gender             *actorprofile.Gender
+	avatar             *string
+	summary            *string
+	birthday           *string
+	height             *int
+	addheight          *int
+	cup_size           *string
+	measurements       *string
+	blood_type         *string
+	nationality        *string
+	hobby              *string
+	skill              *string
+	debut_date         *string
+	source_url         *string
+	source_urls        *map[string]string
+	enriched_at        *time.Time
+	enriched_providers *string
+	enrich_retry_at    *time.Time
+	clearedFields      map[string]struct{}
+	sources            map[int]struct{}
+	removedsources     map[int]struct{}
+	clearedsources     bool
+	aliases            map[int]struct{}
+	removedaliases     map[int]struct{}
+	clearedaliases     bool
+	images             map[int]struct{}
+	removedimages      map[int]struct{}
+	clearedimages      bool
+	done               bool
+	oldValue           func(context.Context) (*ActorProfile, error)
+	predicates         []predicate.ActorProfile
 }
 
 var _ ent.Mutation = (*ActorProfileMutation)(nil)
@@ -3225,6 +3227,91 @@ func (m *ActorProfileMutation) ResetEnrichedAt() {
 	delete(m.clearedFields, actorprofile.FieldEnrichedAt)
 }
 
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (m *ActorProfileMutation) SetEnrichedProviders(s string) {
+	m.enriched_providers = &s
+}
+
+// EnrichedProviders returns the value of the "enriched_providers" field in the mutation.
+func (m *ActorProfileMutation) EnrichedProviders() (r string, exists bool) {
+	v := m.enriched_providers
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEnrichedProviders returns the old "enriched_providers" field's value of the ActorProfile entity.
+// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ActorProfileMutation) OldEnrichedProviders(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEnrichedProviders is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEnrichedProviders requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEnrichedProviders: %w", err)
+	}
+	return oldValue.EnrichedProviders, nil
+}
+
+// ResetEnrichedProviders resets all changes to the "enriched_providers" field.
+func (m *ActorProfileMutation) ResetEnrichedProviders() {
+	m.enriched_providers = nil
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (m *ActorProfileMutation) SetEnrichRetryAt(t time.Time) {
+	m.enrich_retry_at = &t
+}
+
+// EnrichRetryAt returns the value of the "enrich_retry_at" field in the mutation.
+func (m *ActorProfileMutation) EnrichRetryAt() (r time.Time, exists bool) {
+	v := m.enrich_retry_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEnrichRetryAt returns the old "enrich_retry_at" field's value of the ActorProfile entity.
+// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ActorProfileMutation) OldEnrichRetryAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEnrichRetryAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEnrichRetryAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEnrichRetryAt: %w", err)
+	}
+	return oldValue.EnrichRetryAt, nil
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (m *ActorProfileMutation) ClearEnrichRetryAt() {
+	m.enrich_retry_at = nil
+	m.clearedFields[actorprofile.FieldEnrichRetryAt] = struct{}{}
+}
+
+// EnrichRetryAtCleared returns if the "enrich_retry_at" field was cleared in this mutation.
+func (m *ActorProfileMutation) EnrichRetryAtCleared() bool {
+	_, ok := m.clearedFields[actorprofile.FieldEnrichRetryAt]
+	return ok
+}
+
+// ResetEnrichRetryAt resets all changes to the "enrich_retry_at" field.
+func (m *ActorProfileMutation) ResetEnrichRetryAt() {
+	m.enrich_retry_at = nil
+	delete(m.clearedFields, actorprofile.FieldEnrichRetryAt)
+}
+
 // AddSourceIDs adds the "sources" edge to the Actor entity by ids.
 func (m *ActorProfileMutation) AddSourceIDs(ids ...int) {
 	if m.sources == nil {
@@ -3421,7 +3508,7 @@ func (m *ActorProfileMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ActorProfileMutation) Fields() []string {
-	fields := make([]string, 0, 19)
+	fields := make([]string, 0, 21)
 	if m.created_at != nil {
 		fields = append(fields, actorprofile.FieldCreatedAt)
 	}
@@ -3479,6 +3566,12 @@ func (m *ActorProfileMutation) Fields() []string {
 	if m.enriched_at != nil {
 		fields = append(fields, actorprofile.FieldEnrichedAt)
 	}
+	if m.enriched_providers != nil {
+		fields = append(fields, actorprofile.FieldEnrichedProviders)
+	}
+	if m.enrich_retry_at != nil {
+		fields = append(fields, actorprofile.FieldEnrichRetryAt)
+	}
 	return fields
 }
 
@@ -3525,6 +3618,10 @@ func (m *ActorProfileMutation) Field(name string) (ent.Value, bool) {
 		return m.SourceUrls()
 	case actorprofile.FieldEnrichedAt:
 		return m.EnrichedAt()
+	case actorprofile.FieldEnrichedProviders:
+		return m.EnrichedProviders()
+	case actorprofile.FieldEnrichRetryAt:
+		return m.EnrichRetryAt()
 	}
 	return nil, false
 }
@@ -3572,6 +3669,10 @@ func (m *ActorProfileMutation) OldField(ctx context.Context, name string) (ent.V
 		return m.OldSourceUrls(ctx)
 	case actorprofile.FieldEnrichedAt:
 		return m.OldEnrichedAt(ctx)
+	case actorprofile.FieldEnrichedProviders:
+		return m.OldEnrichedProviders(ctx)
+	case actorprofile.FieldEnrichRetryAt:
+		return m.OldEnrichRetryAt(ctx)
 	}
 	return nil, fmt.Errorf("unknown ActorProfile field %s", name)
 }
@@ -3714,6 +3815,20 @@ func (m *ActorProfileMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetEnrichedAt(v)
 		return nil
+	case actorprofile.FieldEnrichedProviders:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEnrichedProviders(v)
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEnrichRetryAt(v)
+		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile field %s", name)
 }
@@ -3801,6 +3916,9 @@ func (m *ActorProfileMutation) ClearedFields() []string {
 	if m.FieldCleared(actorprofile.FieldEnrichedAt) {
 		fields = append(fields, actorprofile.FieldEnrichedAt)
 	}
+	if m.FieldCleared(actorprofile.FieldEnrichRetryAt) {
+		fields = append(fields, actorprofile.FieldEnrichRetryAt)
+	}
 	return fields
 }
 
@@ -3856,6 +3974,9 @@ func (m *ActorProfileMutation) ClearField(name string) error {
 		return nil
 	case actorprofile.FieldEnrichedAt:
 		m.ClearEnrichedAt()
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		m.ClearEnrichRetryAt()
 		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile nullable field %s", name)
@@ -3921,6 +4042,12 @@ func (m *ActorProfileMutation) ResetField(name string) error {
 		return nil
 	case actorprofile.FieldEnrichedAt:
 		m.ResetEnrichedAt()
+		return nil
+	case actorprofile.FieldEnrichedProviders:
+		m.ResetEnrichedProviders()
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		m.ResetEnrichRetryAt()
 		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile field %s", name)
@@ -4790,6 +4917,7 @@ type FileMutation struct {
 	created_at           *time.Time
 	updated_at           *time.Time
 	file_id              *string
+	is_folder            *bool
 	pick_code            *string
 	sha1                 *string
 	name                 *string
@@ -5016,6 +5144,42 @@ func (m *FileMutation) OldFileID(ctx context.Context) (v string, err error) {
 // ResetFileID resets all changes to the "file_id" field.
 func (m *FileMutation) ResetFileID() {
 	m.file_id = nil
+}
+
+// SetIsFolder sets the "is_folder" field.
+func (m *FileMutation) SetIsFolder(b bool) {
+	m.is_folder = &b
+}
+
+// IsFolder returns the value of the "is_folder" field in the mutation.
+func (m *FileMutation) IsFolder() (r bool, exists bool) {
+	v := m.is_folder
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldIsFolder returns the old "is_folder" field's value of the File entity.
+// If the File object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *FileMutation) OldIsFolder(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldIsFolder is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldIsFolder requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldIsFolder: %w", err)
+	}
+	return oldValue.IsFolder, nil
+}
+
+// ResetIsFolder resets all changes to the "is_folder" field.
+func (m *FileMutation) ResetIsFolder() {
+	m.is_folder = nil
 }
 
 // SetPickCode sets the "pick_code" field.
@@ -5593,7 +5757,7 @@ func (m *FileMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *FileMutation) Fields() []string {
-	fields := make([]string, 0, 15)
+	fields := make([]string, 0, 16)
 	if m.created_at != nil {
 		fields = append(fields, file.FieldCreatedAt)
 	}
@@ -5602,6 +5766,9 @@ func (m *FileMutation) Fields() []string {
 	}
 	if m.file_id != nil {
 		fields = append(fields, file.FieldFileID)
+	}
+	if m.is_folder != nil {
+		fields = append(fields, file.FieldIsFolder)
 	}
 	if m.pick_code != nil {
 		fields = append(fields, file.FieldPickCode)
@@ -5653,6 +5820,8 @@ func (m *FileMutation) Field(name string) (ent.Value, bool) {
 		return m.UpdatedAt()
 	case file.FieldFileID:
 		return m.FileID()
+	case file.FieldIsFolder:
+		return m.IsFolder()
 	case file.FieldPickCode:
 		return m.PickCode()
 	case file.FieldSha1:
@@ -5692,6 +5861,8 @@ func (m *FileMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldUpdatedAt(ctx)
 	case file.FieldFileID:
 		return m.OldFileID(ctx)
+	case file.FieldIsFolder:
+		return m.OldIsFolder(ctx)
 	case file.FieldPickCode:
 		return m.OldPickCode(ctx)
 	case file.FieldSha1:
@@ -5745,6 +5916,13 @@ func (m *FileMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetFileID(v)
+		return nil
+	case file.FieldIsFolder:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetIsFolder(v)
 		return nil
 	case file.FieldPickCode:
 		v, ok := value.(string)
@@ -5929,6 +6107,9 @@ func (m *FileMutation) ResetField(name string) error {
 		return nil
 	case file.FieldFileID:
 		m.ResetFileID()
+		return nil
+	case file.FieldIsFolder:
+		m.ResetIsFolder()
 		return nil
 	case file.FieldPickCode:
 		m.ResetPickCode()
@@ -7102,52 +7283,54 @@ func (m *MetadataCacheMutation) ResetEdge(name string) error {
 // MovieMutation represents an operation that mutates the Movie nodes in the graph.
 type MovieMutation struct {
 	config
-	op                Op
-	typ               string
-	id                *int
-	created_at        *time.Time
-	updated_at        *time.Time
-	code              *string
-	manual_code       *string
-	canonical_code    *string
-	javdb_id          *string
-	title             *string
-	release_date      *time.Time
-	duration          *int
-	addduration       *int
-	director_id       *string
-	director_name     *string
-	maker_id          *string
-	maker_name        *string
-	series_id         *string
-	series_name       *string
-	rating            *float64
-	addrating         *float64
-	rating10          *float64
-	addrating10       *float64
-	cover             *string
-	poster            *string
-	fanarts           *[]string
-	appendfanarts     []string
-	metadata          **nfo.Movie
-	metadata_snapshot **domain.MetadataSnapshot
-	scrape_status     *movie.ScrapeStatus
-	clearedFields     map[string]struct{}
-	actors            map[int]struct{}
-	removedactors     map[int]struct{}
-	clearedactors     bool
-	tags              map[int]struct{}
-	removedtags       map[int]struct{}
-	clearedtags       bool
-	files             map[int]struct{}
-	removedfiles      map[int]struct{}
-	clearedfiles      bool
-	subtitles         map[int]struct{}
-	removedsubtitles  map[int]struct{}
-	clearedsubtitles  bool
-	done              bool
-	oldValue          func(context.Context) (*Movie, error)
-	predicates        []predicate.Movie
+	op                   Op
+	typ                  string
+	id                   *int
+	created_at           *time.Time
+	updated_at           *time.Time
+	code                 *string
+	manual_code          *string
+	canonical_code       *string
+	javdb_id             *string
+	title                *string
+	release_date         *time.Time
+	duration             *int
+	addduration          *int
+	director_id          *string
+	director_name        *string
+	maker_id             *string
+	maker_name           *string
+	series_id            *string
+	series_name          *string
+	rating               *float64
+	addrating            *float64
+	rating10             *float64
+	addrating10          *float64
+	cover                *string
+	poster               *string
+	fanarts              *[]string
+	appendfanarts        []string
+	metadata             **nfo.Movie
+	metadata_snapshot    **domain.MetadataSnapshot
+	scrape_status        *movie.ScrapeStatus
+	clearedFields        map[string]struct{}
+	actors               map[int]struct{}
+	removedactors        map[int]struct{}
+	clearedactors        bool
+	tags                 map[int]struct{}
+	removedtags          map[int]struct{}
+	clearedtags          bool
+	files                map[int]struct{}
+	removedfiles         map[int]struct{}
+	clearedfiles         bool
+	subtitles            map[int]struct{}
+	removedsubtitles     map[int]struct{}
+	clearedsubtitles     bool
+	watch_history        *int
+	clearedwatch_history bool
+	done                 bool
+	oldValue             func(context.Context) (*Movie, error)
+	predicates           []predicate.Movie
 }
 
 var _ ent.Mutation = (*MovieMutation)(nil)
@@ -8551,6 +8734,45 @@ func (m *MovieMutation) ResetSubtitles() {
 	m.removedsubtitles = nil
 }
 
+// SetWatchHistoryID sets the "watch_history" edge to the WatchHistory entity by id.
+func (m *MovieMutation) SetWatchHistoryID(id int) {
+	m.watch_history = &id
+}
+
+// ClearWatchHistory clears the "watch_history" edge to the WatchHistory entity.
+func (m *MovieMutation) ClearWatchHistory() {
+	m.clearedwatch_history = true
+}
+
+// WatchHistoryCleared reports if the "watch_history" edge to the WatchHistory entity was cleared.
+func (m *MovieMutation) WatchHistoryCleared() bool {
+	return m.clearedwatch_history
+}
+
+// WatchHistoryID returns the "watch_history" edge ID in the mutation.
+func (m *MovieMutation) WatchHistoryID() (id int, exists bool) {
+	if m.watch_history != nil {
+		return *m.watch_history, true
+	}
+	return
+}
+
+// WatchHistoryIDs returns the "watch_history" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// WatchHistoryID instead. It exists only for internal usage by the builders.
+func (m *MovieMutation) WatchHistoryIDs() (ids []int) {
+	if id := m.watch_history; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetWatchHistory resets all changes to the "watch_history" edge.
+func (m *MovieMutation) ResetWatchHistory() {
+	m.watch_history = nil
+	m.clearedwatch_history = false
+}
+
 // Where appends a list predicates to the MovieMutation builder.
 func (m *MovieMutation) Where(ps ...predicate.Movie) {
 	m.predicates = append(m.predicates, ps...)
@@ -9184,7 +9406,7 @@ func (m *MovieMutation) ResetField(name string) error {
 
 // AddedEdges returns all edge names that were set/added in this mutation.
 func (m *MovieMutation) AddedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.actors != nil {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -9196,6 +9418,9 @@ func (m *MovieMutation) AddedEdges() []string {
 	}
 	if m.subtitles != nil {
 		edges = append(edges, movie.EdgeSubtitles)
+	}
+	if m.watch_history != nil {
+		edges = append(edges, movie.EdgeWatchHistory)
 	}
 	return edges
 }
@@ -9228,13 +9453,17 @@ func (m *MovieMutation) AddedIDs(name string) []ent.Value {
 			ids = append(ids, id)
 		}
 		return ids
+	case movie.EdgeWatchHistory:
+		if id := m.watch_history; id != nil {
+			return []ent.Value{*id}
+		}
 	}
 	return nil
 }
 
 // RemovedEdges returns all edge names that were removed in this mutation.
 func (m *MovieMutation) RemovedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.removedactors != nil {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -9284,7 +9513,7 @@ func (m *MovieMutation) RemovedIDs(name string) []ent.Value {
 
 // ClearedEdges returns all edge names that were cleared in this mutation.
 func (m *MovieMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.clearedactors {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -9296,6 +9525,9 @@ func (m *MovieMutation) ClearedEdges() []string {
 	}
 	if m.clearedsubtitles {
 		edges = append(edges, movie.EdgeSubtitles)
+	}
+	if m.clearedwatch_history {
+		edges = append(edges, movie.EdgeWatchHistory)
 	}
 	return edges
 }
@@ -9312,6 +9544,8 @@ func (m *MovieMutation) EdgeCleared(name string) bool {
 		return m.clearedfiles
 	case movie.EdgeSubtitles:
 		return m.clearedsubtitles
+	case movie.EdgeWatchHistory:
+		return m.clearedwatch_history
 	}
 	return false
 }
@@ -9320,6 +9554,9 @@ func (m *MovieMutation) EdgeCleared(name string) bool {
 // if that edge is not defined in the schema.
 func (m *MovieMutation) ClearEdge(name string) error {
 	switch name {
+	case movie.EdgeWatchHistory:
+		m.ClearWatchHistory()
+		return nil
 	}
 	return fmt.Errorf("unknown Movie unique edge %s", name)
 }
@@ -9339,6 +9576,9 @@ func (m *MovieMutation) ResetEdge(name string) error {
 		return nil
 	case movie.EdgeSubtitles:
 		m.ResetSubtitles()
+		return nil
+	case movie.EdgeWatchHistory:
+		m.ResetWatchHistory()
 		return nil
 	}
 	return fmt.Errorf("unknown Movie edge %s", name)
@@ -17050,8 +17290,6 @@ type WatchHistoryMutation struct {
 	op            Op
 	typ           string
 	id            *int
-	movie_id      *int
-	addmovie_id   *int
 	file_id       *string
 	position      *float64
 	addposition   *float64
@@ -17060,6 +17298,8 @@ type WatchHistoryMutation struct {
 	settings      **domain.PlaybackSettings
 	watched_at    *time.Time
 	clearedFields map[string]struct{}
+	movie         *int
+	clearedmovie  bool
 	done          bool
 	oldValue      func(context.Context) (*WatchHistory, error)
 	predicates    []predicate.WatchHistory
@@ -17165,13 +17405,12 @@ func (m *WatchHistoryMutation) IDs(ctx context.Context) ([]int, error) {
 
 // SetMovieID sets the "movie_id" field.
 func (m *WatchHistoryMutation) SetMovieID(i int) {
-	m.movie_id = &i
-	m.addmovie_id = nil
+	m.movie = &i
 }
 
 // MovieID returns the value of the "movie_id" field in the mutation.
 func (m *WatchHistoryMutation) MovieID() (r int, exists bool) {
-	v := m.movie_id
+	v := m.movie
 	if v == nil {
 		return
 	}
@@ -17195,28 +17434,9 @@ func (m *WatchHistoryMutation) OldMovieID(ctx context.Context) (v int, err error
 	return oldValue.MovieID, nil
 }
 
-// AddMovieID adds i to the "movie_id" field.
-func (m *WatchHistoryMutation) AddMovieID(i int) {
-	if m.addmovie_id != nil {
-		*m.addmovie_id += i
-	} else {
-		m.addmovie_id = &i
-	}
-}
-
-// AddedMovieID returns the value that was added to the "movie_id" field in this mutation.
-func (m *WatchHistoryMutation) AddedMovieID() (r int, exists bool) {
-	v := m.addmovie_id
-	if v == nil {
-		return
-	}
-	return *v, true
-}
-
 // ResetMovieID resets all changes to the "movie_id" field.
 func (m *WatchHistoryMutation) ResetMovieID() {
-	m.movie_id = nil
-	m.addmovie_id = nil
+	m.movie = nil
 }
 
 // SetFileID sets the "file_id" field.
@@ -17452,6 +17672,33 @@ func (m *WatchHistoryMutation) ResetWatchedAt() {
 	m.watched_at = nil
 }
 
+// ClearMovie clears the "movie" edge to the Movie entity.
+func (m *WatchHistoryMutation) ClearMovie() {
+	m.clearedmovie = true
+	m.clearedFields[watchhistory.FieldMovieID] = struct{}{}
+}
+
+// MovieCleared reports if the "movie" edge to the Movie entity was cleared.
+func (m *WatchHistoryMutation) MovieCleared() bool {
+	return m.clearedmovie
+}
+
+// MovieIDs returns the "movie" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// MovieID instead. It exists only for internal usage by the builders.
+func (m *WatchHistoryMutation) MovieIDs() (ids []int) {
+	if id := m.movie; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetMovie resets all changes to the "movie" edge.
+func (m *WatchHistoryMutation) ResetMovie() {
+	m.movie = nil
+	m.clearedmovie = false
+}
+
 // Where appends a list predicates to the WatchHistoryMutation builder.
 func (m *WatchHistoryMutation) Where(ps ...predicate.WatchHistory) {
 	m.predicates = append(m.predicates, ps...)
@@ -17487,7 +17734,7 @@ func (m *WatchHistoryMutation) Type() string {
 // AddedFields().
 func (m *WatchHistoryMutation) Fields() []string {
 	fields := make([]string, 0, 6)
-	if m.movie_id != nil {
+	if m.movie != nil {
 		fields = append(fields, watchhistory.FieldMovieID)
 	}
 	if m.file_id != nil {
@@ -17605,9 +17852,6 @@ func (m *WatchHistoryMutation) SetField(name string, value ent.Value) error {
 // this mutation.
 func (m *WatchHistoryMutation) AddedFields() []string {
 	var fields []string
-	if m.addmovie_id != nil {
-		fields = append(fields, watchhistory.FieldMovieID)
-	}
 	if m.addposition != nil {
 		fields = append(fields, watchhistory.FieldPosition)
 	}
@@ -17622,8 +17866,6 @@ func (m *WatchHistoryMutation) AddedFields() []string {
 // was not set, or was not defined in the schema.
 func (m *WatchHistoryMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
-	case watchhistory.FieldMovieID:
-		return m.AddedMovieID()
 	case watchhistory.FieldPosition:
 		return m.AddedPosition()
 	case watchhistory.FieldDuration:
@@ -17637,13 +17879,6 @@ func (m *WatchHistoryMutation) AddedField(name string) (ent.Value, bool) {
 // type.
 func (m *WatchHistoryMutation) AddField(name string, value ent.Value) error {
 	switch name {
-	case watchhistory.FieldMovieID:
-		v, ok := value.(int)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.AddMovieID(v)
-		return nil
 	case watchhistory.FieldPosition:
 		v, ok := value.(float64)
 		if !ok {
@@ -17718,19 +17953,28 @@ func (m *WatchHistoryMutation) ResetField(name string) error {
 
 // AddedEdges returns all edge names that were set/added in this mutation.
 func (m *WatchHistoryMutation) AddedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.movie != nil {
+		edges = append(edges, watchhistory.EdgeMovie)
+	}
 	return edges
 }
 
 // AddedIDs returns all IDs (to other nodes) that were added for the given edge
 // name in this mutation.
 func (m *WatchHistoryMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case watchhistory.EdgeMovie:
+		if id := m.movie; id != nil {
+			return []ent.Value{*id}
+		}
+	}
 	return nil
 }
 
 // RemovedEdges returns all edge names that were removed in this mutation.
 func (m *WatchHistoryMutation) RemovedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
 	return edges
 }
 
@@ -17742,24 +17986,41 @@ func (m *WatchHistoryMutation) RemovedIDs(name string) []ent.Value {
 
 // ClearedEdges returns all edge names that were cleared in this mutation.
 func (m *WatchHistoryMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.clearedmovie {
+		edges = append(edges, watchhistory.EdgeMovie)
+	}
 	return edges
 }
 
 // EdgeCleared returns a boolean which indicates if the edge with the given name
 // was cleared in this mutation.
 func (m *WatchHistoryMutation) EdgeCleared(name string) bool {
+	switch name {
+	case watchhistory.EdgeMovie:
+		return m.clearedmovie
+	}
 	return false
 }
 
 // ClearEdge clears the value of the edge with the given name. It returns an error
 // if that edge is not defined in the schema.
 func (m *WatchHistoryMutation) ClearEdge(name string) error {
+	switch name {
+	case watchhistory.EdgeMovie:
+		m.ClearMovie()
+		return nil
+	}
 	return fmt.Errorf("unknown WatchHistory unique edge %s", name)
 }
 
 // ResetEdge resets all changes to the edge with the given name in this mutation.
 // It returns an error if the edge is not defined in the schema.
 func (m *WatchHistoryMutation) ResetEdge(name string) error {
+	switch name {
+	case watchhistory.EdgeMovie:
+		m.ResetMovie()
+		return nil
+	}
 	return fmt.Errorf("unknown WatchHistory edge %s", name)
 }

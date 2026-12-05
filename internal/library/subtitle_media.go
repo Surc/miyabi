@@ -52,7 +52,11 @@ func (s *Service) MovieSubtitles(ctx context.Context, id int) ([]SubtitleVideo, 
 func (s *Service) withSubtitleMedia(ctx context.Context, id int, run func(*os.Root, string, []SubtitleVideo) error) error {
 	return s.exportMgr.WithConfig(func(cfg export.Config) error {
 		load := func(mounts []domain.LibrarySource) error {
-			scope := fileScope(s.mergeSources(ctx, mounts))
+			sources, err := s.mergeSources(ctx, mounts)
+			if err != nil {
+				return err
+			}
+			scope := fileScope(sources)
 			record, err := s.database.Movie.Query().Where(movie.IDEQ(id), movie.HasFilesWith(scope)).
 				WithFiles(func(query *ent.FileQuery) { query.Where(scope) }).Only(ctx)
 			if ent.IsNotFound(err) {

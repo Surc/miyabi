@@ -1,5 +1,4 @@
-import { useState, type ReactElement } from 'react'
-import { toast } from 'sonner'
+import { useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import {
   FolderOpenIcon,
   HardDriveIcon,
@@ -11,21 +10,14 @@ import {
   UserRoundIcon
 } from 'lucide-react'
 
-import { describeApiError } from '@/api/client'
 import { useDisconnectPanAccount, usePanAccountStatus, type PanAccount } from '@/api/pan'
 import { useSaveSources, useSources, type SourceKind, type StorageSource } from '@/api/sources'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { InlineError } from '@/components/error-state'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from '@/components/ui/card'
+import { SpotlightCard } from '@/components/ui/spotlight-card'
 import {
   Dialog,
   DialogContent,
@@ -52,16 +44,17 @@ import {
 import { Progress } from '@/components/ui/progress'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
-import { GuangyaLoginDialog } from '@/features/settings/guangya-login-dialog'
+import { providerName } from '@/lib/source'
+import { useTheme } from '@/stores/theme'
 import { PanDirectoryDialog } from '@/features/settings/pan-directory-dialog'
-import { PanLoginDialog } from '@/features/settings/pan-login-dialog'
+import { QrLoginDialog } from '@/features/settings/qr-login-dialog'
 import { SettingsLoading, SettingsSection } from '@/features/settings/shared'
 
 const KIND_LABELS: Record<SourceKind, string> = {
   local: '本地目录',
-  '115': '115 网盘',
-  guangya: '光鸭云盘',
-  pikpak: 'PikPak'
+  '115': providerName('115'),
+  guangya: providerName('guangya'),
+  pikpak: providerName('pikpak')
 }
 
 const KIND_ORDER: SourceKind[] = ['local', '115', 'guangya', 'pikpak']
@@ -89,10 +82,7 @@ export function SourcesSection() {
   const [deleteTarget, setDeleteTarget] = useState<StorageSource | null>(null)
 
   const persist = (next: StorageSource[], onSuccess?: () => void) =>
-    save.mutate(next, {
-      onSuccess,
-      onError: error => toast.error(describeApiError(error))
-    })
+    save.mutate(next, { onSuccess })
 
   function openDraft(source: StorageSource) {
     setDraft(source)
@@ -115,7 +105,10 @@ export function SourcesSection() {
   function remove(id: string) {
     persist(
       (sources.data ?? []).filter(item => item.id !== id),
-      () => setOpen(false)
+      () => {
+        setOpen(false)
+        setDeleteTarget(null)
+      }
     )
   }
 
@@ -161,11 +154,9 @@ export function SourcesSection() {
           />
         ))}
         {(sources.data?.length ?? 0) === 0 && !sources.isPending && !sources.isError ? (
-          <Card size="sm" className="sm:col-span-2">
-            <CardContent>
-              <CardDescription>还没有存储源，点击「添加源」开始。</CardDescription>
-            </CardContent>
-          </Card>
+          <div className="rounded-2xl border border-dashed border-border p-4 text-sm text-muted-foreground sm:col-span-2">
+            还没有存储源，点击「添加源」开始。
+          </div>
         ) : null}
       </div>
 
@@ -182,38 +173,17 @@ export function SourcesSection() {
       ) : null}
 
       {deleteTarget ? (
-        <Dialog
+        <ConfirmDialog
           open
           onOpenChange={next => {
             if (!next) setDeleteTarget(null)
           }}
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>删除存储源？</DialogTitle>
-              <DialogDescription>
-                将移除存储源「{deleteTarget.name || '未命名'}
-                」，其挂载绑定也会一并清除，此操作不可撤销。
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                onClick={() => {
-                  const id = deleteTarget.id
-                  setDeleteTarget(null)
-                  remove(id)
-                }}
-              >
-                确认删除
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+          title="删除存储源？"
+          description={`将移除存储源「${deleteTarget.name || '未命名'}」，其挂载绑定也会一并清除，此操作不可撤销。`}
+          confirmLabel="确认删除"
+          pending={save.isPending}
+          onConfirm={() => remove(deleteTarget.id)}
+        />
       ) : null}
     </SettingsSection>
   )
@@ -228,10 +198,29 @@ function SourceCard({
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
-  return source.kind === '115' || source.kind === 'guangya' ? (
+  return source.kind === '115' || source.kind === 'guangya' || source.kind === 'pikpak' ? (
     <PanSourceCard source={source} provider={source.kind} onEdit={onEdit} onBind={onBind} />
   ) : (
     <PlainSourceCard source={source} onEdit={onEdit} />
+  )
+}
+
+function SourceSpotlight({ children }: { children: ReactNode }) {
+  const { resolvedTheme } = useTheme()
+  return (
+    <SpotlightCard
+      theme={resolvedTheme}
+      spotlightColor="var(--primary)"
+      intensity={0.14}
+      spotlightSize={200}
+      proximity={0}
+      grain={0}
+      ambient={false}
+      className="h-full rounded-2xl bg-card p-4 text-card-foreground transition-colors focus-within:ring-2 focus-within:ring-ring hover:bg-card/90"
+      style={{ '--spotlight-card-border': 'var(--border)' } as CSSProperties}
+    >
+      {children}
+    </SpotlightCard>
   )
 }
 
@@ -248,18 +237,20 @@ function PlainSourceCard({ source, onEdit }: { source: StorageSource; onEdit: ()
   const path = sourcePath(source)
 
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <span className="truncate">{source.name}</span>
-          <Badge variant="secondary">{label}</Badge>
-        </CardTitle>
-        {path ? <CardDescription className="truncate">{path}</CardDescription> : null}
-        <CardAction>
+    <SourceSpotlight>
+      <div className="relative z-10 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-base font-semibold">{source.name}</span>
+            <Badge variant="secondary">{label}</Badge>
+          </div>
+          {path ? <p className="mt-1 truncate text-sm text-muted-foreground">{path}</p> : null}
+        </div>
+        <div className="shrink-0">
           <EditAction onEdit={onEdit} />
-        </CardAction>
-      </CardHeader>
-    </Card>
+        </div>
+      </div>
+    </SourceSpotlight>
   )
 }
 
@@ -270,7 +261,7 @@ function PanSourceCard({
   onBind
 }: {
   source: StorageSource
-  provider: '115' | 'guangya'
+  provider: '115' | 'guangya' | 'pikpak'
   onEdit: () => void
   onBind: (accountID: string) => void
 }) {
@@ -279,25 +270,27 @@ function PanSourceCard({
   const disconnect = useDisconnectPanAccount(accountID)
   const profile = status.data?.account
   const providerLabel = KIND_LABELS[provider]
-  const login = (trigger: ReactElement) =>
-    provider === 'guangya' ? (
-      <GuangyaLoginDialog onAuthorized={onBind}>{trigger}</GuangyaLoginDialog>
-    ) : (
-      <PanLoginDialog onAuthorized={onBind}>{trigger}</PanLoginDialog>
-    )
+  const login = (trigger: ReactElement) => (
+    <QrLoginDialog
+      provider={provider === 'guangya' ? 'guangya' : provider === 'pikpak' ? 'pikpak' : 'pan'}
+      onAuthorized={onBind}
+    >
+      {trigger}
+    </QrLoginDialog>
+  )
 
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <span className="truncate">{source.name}</span>
-          <Badge variant="secondary">{providerLabel}</Badge>
-        </CardTitle>
-        <CardAction>
-          <EditAction onEdit={onEdit} />
-        </CardAction>
-      </CardHeader>
-      <CardContent>
+    <SourceSpotlight>
+      <div className="relative z-10 flex h-full flex-col gap-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-base font-semibold">{source.name}</span>
+            <Badge variant="secondary">{providerLabel}</Badge>
+          </div>
+          <div className="shrink-0">
+            <EditAction onEdit={onEdit} />
+          </div>
+        </div>
         {!accountID ? (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">未绑定账号</span>
@@ -353,8 +346,8 @@ function PanSourceCard({
             </div>
           </div>
         )}
-      </CardContent>
-    </Card>
+      </div>
+    </SourceSpotlight>
   )
 }
 
@@ -464,8 +457,8 @@ function SourceDialog({
               </SelectTrigger>
               <SelectContent>
                 {KIND_ORDER.map(value => (
-                  <SelectItem key={value} value={value} disabled={value === 'pikpak'}>
-                    {value === 'pikpak' ? `${KIND_LABELS[value]}（即将支持）` : KIND_LABELS[value]}
+                  <SelectItem key={value} value={value}>
+                    {KIND_LABELS[value]}
                   </SelectItem>
                 ))}
               </SelectContent>

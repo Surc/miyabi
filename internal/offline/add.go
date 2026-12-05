@@ -77,8 +77,10 @@ func (service *Service) warmMetadata(code string) {
 		return
 	}
 	code = codeid.Normalize(code)
+	service.warmers.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer service.warmers.Done()
+		ctx, cancel := context.WithTimeout(service.rootCtx, 60*time.Second)
 		defer cancel()
 		_, _ = service.metadata.Resolve(ctx, domain.MovieRef{Code: code})
 	}()
@@ -152,7 +154,7 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	}
 	sess, err := service.drive.OpenSource(ctx, source)
 	if err != nil {
-		return domain.OfflineSubmission{}, fmt.Errorf("open 115 account for offline download: %w", err)
+		return domain.OfflineSubmission{}, fmt.Errorf("open pan account for offline download: %w", err)
 	}
 	directory := source.Directory
 
@@ -218,11 +220,11 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 			Save(submitContext)
 		return err
 	}); err != nil {
-		return domain.OfflineSubmission{}, fmt.Errorf("record 115 offline download: %w", err)
+		return domain.OfflineSubmission{}, fmt.Errorf("record offline download: %w", err)
 	}
 	remote, err := service.submit(submitContext, sess, hash, ed2kURI, nil)
 	if err != nil {
-		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, fmt.Errorf("submit 115 offline download: %w", err))
+		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, fmt.Errorf("submit offline download: %w", err))
 	}
 	if err := service.recordSubmission(submitContext, sess, created, state, remote); err != nil {
 		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, err)

@@ -53,7 +53,7 @@ func taskPayloadJSON(t testing.TB, value any) json.RawMessage {
 	return payload
 }
 
-func TestNewPersistsDeviceWithoutSelectingRoute(t *testing.T) {
+func TestNewPersistsDeviceUUID(t *testing.T) {
 	dataDir := t.TempDir()
 	store, err := database.Open(t.Context(), dataDir)
 	if err != nil {
@@ -64,9 +64,6 @@ func TestNewPersistsDeviceWithoutSelectingRoute(t *testing.T) {
 	first, err := New(t.Context(), store.Client, dataDir, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if status, active := first.javdb.Route(); active || status.Host != "" {
-		t.Fatalf("new service selected a route: %#v", status)
 	}
 	first.Close()
 
@@ -126,35 +123,6 @@ func TestNewRestoresAndRemovesJavDBSession(t *testing.T) {
 	}
 	if _, err := os.Stat(sessionPath); !os.IsNotExist(err) || service.JavDBSessionStatus(ctx) != javdb.SessionSignedOut {
 		t.Fatalf("JavDB session was not removed: %v", err)
-	}
-}
-
-func TestNewRestoresPersistedRoute(t *testing.T) {
-	dataDir := t.TempDir()
-	store, err := database.Open(t.Context(), dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	saved := persistedRoute{Host: "https://cached.example", LatencyMS: 125}
-	if err := database.SaveSetting(t.Context(), store.Client, javdbRouteSetting, saved); err != nil {
-		t.Fatal(err)
-	}
-	service, err := New(t.Context(), store.Client, dataDir, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	status, active := service.javdb.Route()
-	if !active || status.Host != saved.Host || status.Latency.Milliseconds() != saved.LatencyMS {
-		t.Fatalf("restored route = %#v", status)
-	}
-	if err := service.persistActiveRoute(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	restored, found, err := database.LoadSetting[persistedRoute](t.Context(), store.Client, javdbRouteSetting)
-	if err != nil || !found || restored != saved {
-		t.Fatalf("persisted route = %#v, found = %t, error = %v", restored, found, err)
 	}
 }
 
@@ -265,6 +233,9 @@ func (s *stubProviderWithMagnets) Close() {}
 func (s *stubProviderWithMagnets) Search(context.Context, string, domain.SearchOptions) ([]domain.Movie, error) {
 	return s.movies, nil
 }
+func (s *stubProviderWithMagnets) ResolveMovieID(context.Context, string) (string, error) {
+	return "movie-1", nil
+}
 func (s *stubProviderWithMagnets) Browse(context.Context, domain.BrowseOptions) ([]domain.Movie, error) {
 	return s.movies, nil
 }
@@ -276,15 +247,6 @@ func (s *stubProviderWithMagnets) Magnets(context.Context, string) ([]domain.Mag
 }
 func (s *stubProviderWithMagnets) FetchMedia(context.Context, string) (domain.Media, error) {
 	return domain.Media{}, nil
-}
-func (s *stubProviderWithMagnets) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	return nil, nil
-}
-func (s *stubProviderWithMagnets) ResolveMovieID(context.Context, string) (string, error) {
-	return "movie-1", nil
-}
-func (s *stubProviderWithMagnets) Route() (javdb.RouteStatus, bool) {
-	return javdb.RouteStatus{}, false
 }
 func (s *stubProviderWithMagnets) Name() string { return "javdb" }
 func (s *stubProviderWithMagnets) Find(ctx context.Context, ref domain.MovieRef) ([]domain.Magnet, error) {
@@ -430,57 +392,5 @@ func TestNewWithClientsHasNoJavDBMagnetSource(t *testing.T) {
 	magnets, err := service.MagnetsByCode(t.Context(), "SSIS-001", "")
 	if err != nil || len(magnets) != 0 {
 		t.Fatalf("JavDB must not be a magnet source: %+v %v", magnets, err)
-	}
-}
-
-type stubProviderWithRoute struct {
-	stubProviderWithMagnets
-	route javdb.RouteStatus
-}
-
-func (s *stubProviderWithRoute) Route() (javdb.RouteStatus, bool) {
-	return s.route, true
-}
-
-func TestCachedJavDBIgnoresPersistActiveRouteFailure(t *testing.T) {
-	store, err := database.Open(t.Context(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	provider := &stubProviderWithRoute{
-		route: javdb.RouteStatus{Host: "https://new-route.example"},
-	}
-	service, err := NewWithClients(t.Context(), store.Client, provider, nil, &stubLocalState{}, nil)
-	if err != nil {
-		store.Close()
-		t.Fatal(err)
-	}
-
-	// Close the DB store so any write in persistActiveRoute fails
-	store.Close()
-
-	cache := newResponseCache[string](2, time.Hour)
-	var loadCalls int
-	load := func(context.Context) (string, time.Duration, error) {
-		loadCalls++
-		return "test-result", 0, nil
-	}
-
-	val, err := cachedJavDB(t.Context(), service, cache, "key-1", load)
-	if err != nil {
-		t.Fatalf("cachedJavDB should succeed even if persistActiveRoute fails, got err: %v", err)
-	}
-	if val != "test-result" {
-		t.Fatalf("expected test-result, got %s", val)
-	}
-	if loadCalls != 1 {
-		t.Fatalf("expected 1 load call, got %d", loadCalls)
-	}
-
-	// Second request should hit cache and not invoke load again
-	val2, err := cachedJavDB(t.Context(), service, cache, "key-1", load)
-	if err != nil || val2 != "test-result" || loadCalls != 1 {
-		t.Fatalf("expected cached result without reload, got val=%s, calls=%d, err=%v", val2, loadCalls, err)
 	}
 }

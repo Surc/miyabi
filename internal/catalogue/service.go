@@ -19,31 +19,26 @@ import (
 	"github.com/ppxb/miyabi/internal/netx"
 )
 
-const (
-	javdbDeviceSetting = "javdb.device_uuid"
-	javdbRouteSetting  = "javdb.route"
-)
-
-type persistedRoute struct {
-	Host      string `json:"host"`
-	LatencyMS int64  `json:"latency_ms"`
-}
+const javdbDeviceSetting = "javdb.device_uuid"
 
 // Service combines JavDB catalogue data with Miyabi's local library and workflow state.
 type Service struct {
 	database     *ent.Client
+	proxy        *netx.ProxyManager
 	local        LocalState
 	javdb        JavDBClient
 	javbus       JavBusSource
 	sukebei      magnet.Source
 	extraMagnets []magnet.Source
 	aggregator   *magnet.Aggregator
+	// metadata resolves code-based discover details. It is set once during
+	// startup because metadata.Service is constructed after the catalogue.
+	metadata MetadataResolver
 
 	magnetMu       sync.RWMutex
 	magnetToggles  map[string]*magnet.Toggle
 	magnetSettings []domain.SourceToggle
 
-	proxy         *netx.ProxyManager
 	lists         *responseCache[[]domain.Movie]
 	details       *responseCache[domain.MovieDetail]
 	tags          *responseCache[[]domain.TagCategory]
@@ -51,14 +46,11 @@ type Service struct {
 	javdbComments *responseCache[domain.MovieComments]
 	javdbED2K     *responseCache[[]domain.ED2KResource]
 
-	persistRouteMu   sync.Mutex
 	javdbSessionMu   sync.Mutex
 	javdbSessionPath string
-	// Used only to avoid redundant database writes; live state belongs to JavDB.
-	lastSavedRoute persistedRoute
 }
 
-// New creates the lazy JavDB client and restores/persists device UUID and route settings.
+// New creates the lazy JavDB client and restores/persists its device UUID.
 // On success, Close also releases the supplied magnet source.
 func New(
 	ctx context.Context,
@@ -84,20 +76,14 @@ func New(
 		}
 	}
 
-	route, _, err := database.LoadSetting[persistedRoute](ctx, db, javdbRouteSetting)
-	if err != nil {
-		return nil, err
-	}
 	sessionPath := filepath.Join(dataDir, "javdb-session")
 	token, err := os.ReadFile(sessionPath)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read JavDB session: %w", err)
 	}
 	client, err := javdb.New(javdb.Options{
-		DeviceUUID:    deviceUUID,
-		Proxy:         proxy,
-		CachedHost:    route.Host,
-		CachedLatency: time.Duration(route.LatencyMS) * time.Millisecond,
+		DeviceUUID: deviceUUID,
+		Proxy:      proxy,
 	})
 	if err != nil {
 		return nil, err
@@ -109,9 +95,9 @@ func New(
 	magnetSources := make([]magnet.Source, 0, len(extraMagnets)+1)
 	magnetSources = append(magnetSources, extraMagnets...)
 	magnetSources = append(magnetSources, javdb.NewMagnetSource(client))
-	service := newService(db, client, supplement, local, route, sukebei, magnetSources...)
-	service.javdbSessionPath = sessionPath
+	service := newService(db, client, supplement, local, sukebei, magnetSources...)
 	service.proxy = proxy
+	service.javdbSessionPath = sessionPath
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}
@@ -130,11 +116,7 @@ func NewWithClients(
 	sukebei magnet.Source,
 	extraMagnets ...magnet.Source,
 ) (*Service, error) {
-	route, _, err := database.LoadSetting[persistedRoute](ctx, db, javdbRouteSetting)
-	if err != nil {
-		return nil, err
-	}
-	service := newService(db, primary, supplement, local, route, sukebei, extraMagnets...)
+	service := newService(db, primary, supplement, local, sukebei, extraMagnets...)
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}
@@ -148,12 +130,12 @@ func NewWithClients(
 const (
 	listCacheSize, listCacheTTL       = 128, time.Minute
 	detailCacheSize, detailCacheTTL   = 256, 5 * time.Minute
-	tagsCacheSize, tagsCacheTTL       = 5, 24 * time.Hour
 	magnetsCacheSize, magnetsCacheTTL = 512, 6 * time.Hour
 	magnetsEmptyTTL                   = 5 * time.Minute
+	tagsCacheSize, tagsCacheTTL       = 16, 6 * time.Hour
 )
 
-func newService(database *ent.Client, primary JavDBClient, supplement JavBusSource, local LocalState, route persistedRoute, sukebei magnet.Source, extraMagnets ...magnet.Source) *Service {
+func newService(database *ent.Client, primary JavDBClient, supplement JavBusSource, local LocalState, sukebei magnet.Source, extraMagnets ...magnet.Source) *Service {
 	// Magnet sources are the supplementary providers plus any extra sources. JavDB
 	// (wired by New) is one extra source that self-skips without a JavDB id.
 	sources := make([]magnet.Source, 0, 2+len(extraMagnets))
@@ -185,7 +167,6 @@ func newService(database *ent.Client, primary JavDBClient, supplement JavBusSour
 		javdbComments:  newResponseCache[domain.MovieComments](512, commentCacheTTL),
 		javdbED2K:      newResponseCache[[]domain.ED2KResource](64, 2*time.Minute),
 		local:          local,
-		lastSavedRoute: route,
 	}
 }
 
@@ -209,9 +190,8 @@ func (service *Service) Close() {
 func (service *Service) Search(ctx context.Context, keyword string, options domain.SearchOptions) ([]Movie, error) {
 	keyword = strings.TrimSpace(keyword)
 	key := fmt.Sprintf("search:%q:%#v", keyword, options)
-	movies, err := cachedJavDB(ctx, service, service.lists, key, func(ctx context.Context) ([]domain.Movie, time.Duration, error) {
-		movies, err := service.javdb.Search(ctx, keyword, options)
-		return movies, 0, err
+	movies, err := service.lists.getDefault(ctx, key, func(ctx context.Context) ([]domain.Movie, error) {
+		return service.javdb.Search(ctx, keyword, options)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search JavDB: %w", err)
@@ -227,12 +207,20 @@ func projectSearchMovies(ctx context.Context, movies []domain.Movie) []Movie {
 	return projected
 }
 
+func (service *Service) ResolveMovieID(ctx context.Context, code string) (string, error) {
+	id, err := service.javdb.ResolveMovieID(ctx, code)
+	if err != nil {
+		return "", fmt.Errorf("resolve JavDB movie ID: %w", err)
+	}
+	return id, nil
+}
+
 func (service *Service) Browse(
 	ctx context.Context,
 	options domain.BrowseOptions,
 ) ([]Movie, error) {
 	key := fmt.Sprintf("browse:%#v", options)
-	movies, err := cachedJavDB(ctx, service, service.lists, key, func(ctx context.Context) ([]domain.Movie, time.Duration, error) {
+	movies, err := service.lists.get(ctx, key, func(ctx context.Context) ([]domain.Movie, time.Duration, error) {
 		movies, err := service.javdb.Browse(ctx, options)
 		return movies, 0, err
 	})
@@ -242,23 +230,13 @@ func (service *Service) Browse(
 	return projectMovies(ctx, movies), nil
 }
 
-func (service *Service) ResolveMovieID(ctx context.Context, code string) (string, error) {
-	id, err := service.javdb.ResolveMovieID(ctx, code)
-	if err != nil {
-		return "", fmt.Errorf("resolve JavDB movie ID: %w", err)
-	}
-	return id, nil
-}
-
 func (service *Service) CatalogueDetail(ctx context.Context, movieID string) (domain.MovieDetail, error) {
-	return cachedJavDB(ctx, service, service.details, movieID, func(ctx context.Context) (domain.MovieDetail, time.Duration, error) {
+	return service.details.get(ctx, movieID, func(ctx context.Context) (domain.MovieDetail, time.Duration, error) {
 		detail, err := service.javdb.MovieDetail(ctx, movieID)
 		if err != nil {
 			return domain.MovieDetail{}, 0, err
 		}
-		if err := service.completeMovieTags(ctx, &detail); err != nil {
-			return domain.MovieDetail{}, 0, err
-		}
+		detail.Tags = namedMovieTags(detail.Tags)
 		return detail, 0, nil
 	})
 }
@@ -273,6 +251,7 @@ func (service *Service) MovieDetail(ctx context.Context, movieID string) (MovieD
 	if err != nil {
 		return MovieDetail{}, fmt.Errorf("get JavDB movie detail: %w", err)
 	}
+	normalizeDetailRating(&movie.Movie)
 	projected := projectMovies(ctx, []domain.Movie{movie.Movie})
 	return MovieDetail{
 		Movie:         projected[0],
@@ -311,17 +290,6 @@ func (service *Service) Media(ctx context.Context, rawURL string) (domain.Media,
 	return media, nil
 }
 
-func (service *Service) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCategory, error) {
-	categories, err := cachedJavDB(ctx, service, service.tags, string(zone), func(ctx context.Context) ([]domain.TagCategory, time.Duration, error) {
-		categories, err := service.javdb.Tags(ctx, zone)
-		return categories, 0, err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get JavDB tags: %w", err)
-	}
-	return categories, nil
-}
-
 // ProjectMetadataDetail converts resolved multi-source metadata into the discover
 // detail response, deriving release status the same way as the catalogue path.
 func ProjectMetadataDetail(meta domain.MovieMetadata) MovieDetail {
@@ -343,6 +311,7 @@ func ProjectMetadataDetail(meta domain.MovieMetadata) MovieDetail {
 	if relatedMovies == nil {
 		relatedMovies = []domain.MovieReference{}
 	}
+	normalizeDetailRating(&movie)
 	projected := projectMovies(context.Background(), []domain.Movie{movie})
 	return MovieDetail{
 		Movie:         projected[0],
@@ -350,6 +319,17 @@ func ProjectMetadataDetail(meta domain.MovieMetadata) MovieDetail {
 		ActorMovies:   actorMovies,
 		RelatedMovies: relatedMovies,
 	}
+}
+
+// normalizeDetailRating keeps detail metrics on one scale. Cards keep their
+// source scale; only the detail projection promises a 10-point maximum.
+func normalizeDetailRating(movie *domain.Movie) {
+	if movie.Rating <= 0 {
+		movie.RatingMax = 10
+		return
+	}
+	movie.Rating = domain.NormalizeRating10(movie.Rating, movie.RatingMax)
+	movie.RatingMax = 10
 }
 
 func projectMovies(
@@ -385,22 +365,4 @@ func projectMovies(
 		}
 	}
 	return result
-}
-
-func (service *Service) persistActiveRoute(ctx context.Context) error {
-	service.persistRouteMu.Lock()
-	defer service.persistRouteMu.Unlock()
-	active, ok := service.javdb.Route()
-	if !ok {
-		return nil
-	}
-	route := persistedRoute{Host: active.Host, LatencyMS: active.Latency.Milliseconds()}
-	if route == service.lastSavedRoute {
-		return nil
-	}
-	if err := database.SaveSetting(ctx, service.database, javdbRouteSetting, route); err != nil {
-		return fmt.Errorf("cache JavDB route: %w", err)
-	}
-	service.lastSavedRoute = route
-	return nil
 }

@@ -1,3 +1,4 @@
+import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
@@ -66,9 +67,21 @@ export function LibraryPage() {
           <MovieShelfSection
             title="最近加入"
             movies={recent.data?.movies ?? []}
+            isPending={recent.isPending}
+            isError={recent.isError}
+            onRetry={() => void recent.refetch()}
+            retrying={recent.isFetching}
             onPlay={setPlayingId}
           />
-          <MovieShelfSection title="高分影片" movies={topRated.data ?? []} onPlay={setPlayingId} />
+          <MovieShelfSection
+            title="高分影片"
+            movies={topRated.data ?? []}
+            isPending={topRated.isPending}
+            isError={topRated.isError}
+            onRetry={() => void topRated.refetch()}
+            retrying={topRated.isFetching}
+            onPlay={setPlayingId}
+          />
           {!library.isPending && library.data?.total === 0 ? (
             <LibraryEmptyState source={library.data?.source} />
           ) : null}
@@ -97,7 +110,7 @@ function LibraryEmptyState({ source }: { source?: LibrarySource }) {
 
   return (
     <EmptyState
-      className="min-h-0 flex-1 py-12"
+      fill
       title={
         !source
           ? '在设置 → 源管理中添加并登录存储源后，扫描入库'
@@ -106,6 +119,18 @@ function LibraryEmptyState({ source }: { source?: LibrarySource }) {
               ? `${latestScan?.rebuild ? '正在重建' : '正在同步'}，识别到的影片会陆续显示`
               : '连接中，等待更新媒体库进度'
             : '未识别到影片'
+      }
+      actions={
+        !source ? (
+          <Button
+            variant="outline"
+            size="sm"
+            nativeButton={false}
+            render={<Link to="/settings/sources" />}
+          >
+            去源管理
+          </Button>
+        ) : undefined
       }
     />
   )

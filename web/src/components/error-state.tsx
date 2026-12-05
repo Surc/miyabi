@@ -18,7 +18,7 @@ function RetryAction({
 }: RetryProps & { onRetry: () => void }) {
   return (
     <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-      <RefreshCwIcon className={cn('size-4', retrying && 'animate-spin')} />
+      <RefreshCwIcon data-icon="inline-start" className={cn(retrying && 'animate-spin')} />
       {retryLabel}
     </Button>
   )
@@ -32,6 +32,7 @@ export function ErrorState({
 }: RetryProps & { message: string; className?: string }) {
   return (
     <EmptyState
+      variant="page"
       emoji="(･o･;)"
       title={message}
       className={className}

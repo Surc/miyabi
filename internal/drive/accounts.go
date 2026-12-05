@@ -3,11 +3,14 @@ package drive
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -16,7 +19,7 @@ const (
 	accountRefreshWindow = 30 * time.Minute
 )
 
-// accountRecord is one 115 account's tokens and mounted directory. Each account
+// accountRecord is one storage account's tokens and mounted directory. Each account
 // is its own PanAccount row, so writes update a single row and need no global
 // lock or in-memory mirror.
 type accountRecord struct {
@@ -114,10 +117,19 @@ func (d *Drive) accountCredVersion(accountID string) uint64 {
 	return d.accountCredVersions[accountID]
 }
 
-func (d *Drive) accountAuthVersion(accountID string) uint64 {
+// AuthorizationVersion reports the in-memory login/mount revision of an account.
+// Playback sessions compare it to detect a replaced mount without reading the
+// account row on every request.
+func (d *Drive) AuthorizationVersion(accountID string) uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.accountAuthVersions[accountID]
+}
+
+func (d *Drive) bumpMountsVersion() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.mountVersion++
 }
 
 // bumpAccountCredential invalidates commits that were authorized by older credentials.
@@ -147,7 +159,6 @@ func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mo
 	if accountID == "" {
 		return nil
 	}
-	d.bumpAccountAuthorization(accountID)
 	updated, err := d.database.PanAccount.Update().
 		Where(panaccount.AccountID(accountID)).
 		SetDirectoryID(mount.ID).
@@ -158,20 +169,56 @@ func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mo
 	if err == nil && updated == 0 {
 		return pan.ErrUnauthorized
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// Bump after the write completes so a session created while the mount was
+	// changing cannot pair the new version with the old directory snapshot.
+	d.bumpAccountAuthorization(accountID)
+	d.bumpMountsVersion()
+	return nil
 }
 
 func (d *Drive) removeAccount(ctx context.Context, accountID string) error {
 	if accountID == "" {
 		return nil
 	}
-	removed, err := d.database.PanAccount.Delete().Where(panaccount.AccountID(accountID)).Exec(ctx)
-	d.invalidateAccountStatus(accountID)
-	if err != nil || removed == 0 {
+	tx, err := d.database.Tx(ctx)
+	if err != nil {
 		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	codes, err := removeAccountLibraryData(ctx, tx, accountID)
+	if err != nil {
+		return err
+	}
+	removed, err := tx.PanAccount.Delete().Where(panaccount.AccountID(accountID)).Exec(ctx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.invalidateAccountStatus(accountID)
+	if d.exportDir != nil {
+		if dir := d.exportDir(); dir != "" {
+			for _, code := range codes {
+				recreated, err := d.database.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
+				if err != nil || recreated {
+					continue
+				}
+				if _, err := export.RemoveMovieExport(dir, code); err != nil {
+					slog.WarnContext(ctx, "remove account export failed", "account", accountID, "code", code, "error", err)
+				}
+			}
+		}
+	}
+	if removed == 0 {
+		return nil
 	}
 	d.bumpAccountCredential(accountID)
 	d.bumpAccountAuthorization(accountID)
+	d.bumpMountsVersion()
 	return nil
 }
 
@@ -188,9 +235,23 @@ func (d *Drive) Mount(ctx context.Context, accountID string) (domain.LibrarySour
 	return record.Directory.source(), true, nil
 }
 
+// mountsSnapshot caches the mounted sources at one mount version.
+type mountsSnapshot struct {
+	version uint64
+	sources []domain.LibrarySource
+}
+
 // Mounts returns every stored account's mounted library source, without
 // verifying credentials, so callers can operate each account independently.
+// The list is cached until a mount or account row changes.
 func (d *Drive) Mounts(ctx context.Context) ([]domain.LibrarySource, error) {
+	d.mu.Lock()
+	version := d.mountVersion
+	cache := d.mountsCache
+	d.mu.Unlock()
+	if cache != nil && cache.version == version {
+		return slices.Clone(cache.sources), nil
+	}
 	rows, err := d.database.PanAccount.Query().
 		Where(panaccount.DirectoryIDNEQ("")).
 		Order(ent.Asc(panaccount.FieldAccountID), ent.Asc(panaccount.FieldDirectoryID)).
@@ -202,6 +263,9 @@ func (d *Drive) Mounts(ctx context.Context) ([]domain.LibrarySource, error) {
 	for _, row := range rows {
 		result = append(result, recordOf(row).Directory.source())
 	}
+	d.mu.Lock()
+	d.mountsCache = &mountsSnapshot{version: version, sources: slices.Clone(result)}
+	d.mu.Unlock()
 	return result, nil
 }
 
@@ -284,13 +348,13 @@ func (d *Drive) StartAccountRefresh(ctx context.Context) {
 func (d *Drive) refreshExpiringAccounts(ctx context.Context) {
 	rows, err := d.listAccounts(ctx)
 	if err != nil {
-		slog.Warn("load 115 accounts for refresh", "error", err)
+		slog.Warn("load accounts for refresh", "error", err)
 		return
 	}
 	for _, row := range rows {
 		if tokensNeedRefresh(recordOf(row).Tokens) {
 			if err := d.refreshAccountTokens(ctx, row.AccountID); err != nil {
-				slog.Warn("refresh 115 account tokens", "account", row.AccountID, "error", err)
+				slog.Warn("refresh account tokens", "account", row.AccountID, "error", err)
 			}
 		}
 	}

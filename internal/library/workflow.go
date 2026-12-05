@@ -2,8 +2,9 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"strconv"
+	"slices"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
@@ -156,21 +157,126 @@ func metadataGroups(ctx context.Context, database *ent.Client, records []*ent.Ta
 	if err != nil {
 		return nil, err
 	}
+	reused := make(map[int][]int, len(records))
+	ids := make(map[int]struct{})
 	for _, record := range records {
-		input := payloads[record.ID]
-		if len(input.ReusedTasks) == 0 {
+		refs := payloads[record.ID].ReusedTasks
+		if len(refs) == 0 {
 			continue
 		}
-		// Expand the saved reference array in SQLite instead of binding one
-		// parameter per movie, which exceeds SQLite's limit for large libraries.
-		filter := sql.ExprP(children.C(task.FieldID)+" IN (SELECT value FROM json_each(?, '$.reused_tasks'))", string(record.Payload))
-		groups, err := queryMetadataGroups(ctx, database, "CAST("+strconv.Itoa(record.ID)+" AS INTEGER)", filter)
-		if err != nil {
-			return nil, err
+		seen := make(map[int]struct{}, len(refs))
+		unique := make([]int, 0, len(refs))
+		for _, id := range refs {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+			ids[id] = struct{}{}
 		}
-		result = append(result, groups...)
+		reused[record.ID] = unique
+	}
+	if len(reused) == 0 {
+		return result, nil
+	}
+	entries, err := loadReusedTaskEntries(ctx, database, ids)
+	if err != nil {
+		return nil, err
+	}
+	for parentID, refs := range reused {
+		result = append(result, groupReusedTasks(parentID, refs, entries)...)
 	}
 	return result, nil
+}
+
+type reusedTaskEntry struct {
+	ID            int         `json:"id"`
+	Status        task.Status `json:"status"`
+	Error         *string     `json:"error"`
+	UpdatedAt     time.Time   `json:"updated_at"`
+	RetryAt       *time.Time  `json:"retry_at"`
+	MetadataReady bool        `json:"metadata_ready"`
+}
+
+// loadReusedTaskEntries loads every referenced scrape task in one query. The
+// reference array is expanded in SQLite to stay below its bind limit.
+func loadReusedTaskEntries(ctx context.Context, database *ent.Client, ids map[int]struct{}) (map[int]reusedTaskEntry, error) {
+	list := make([]int, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	slices.Sort(list)
+	idsJSON, err := json.Marshal(list)
+	if err != nil {
+		return nil, err
+	}
+	children := sql.Table(task.Table)
+	filter := sql.ExprP(children.C(task.FieldID)+" IN (SELECT value FROM json_each(?))", string(idsJSON))
+	reused := sql.Select(
+		children.C(task.FieldID),
+		children.C(task.FieldStatus),
+		children.C(task.FieldError),
+		children.C(task.FieldUpdatedAt),
+		children.C(task.FieldRetryAt),
+		sql.As("coalesce("+tasks.JSONExtract(children.C(task.FieldPayload), "metadata_ready")+", 0)", "metadata_ready"),
+	).From(children).Where(sql.And(
+		sql.EQ(children.C(task.FieldType), string(tasks.KindScrape)), filter)).As("reused_tasks")
+	var rows []reusedTaskEntry
+	if err := database.Task.Query().Where(func(s *sql.Selector) {
+		s.Join(reused).On(s.C(task.FieldID), reused.C(task.FieldID))
+		s.Select(s.C(task.FieldID), s.C(task.FieldStatus), s.C(task.FieldError), s.C(task.FieldUpdatedAt), s.C(task.FieldRetryAt), reused.C("metadata_ready"))
+	}).Select(task.FieldID).Scan(ctx, &rows); err != nil {
+		return nil, err
+	}
+	entries := make(map[int]reusedTaskEntry, len(rows))
+	for _, row := range rows {
+		entries[row.ID] = row
+	}
+	return entries, nil
+}
+
+// groupReusedTasks mirrors the parent/type/status grouping used for direct
+// scan_task_id children; one referenced task may belong to several parents.
+func groupReusedTasks(parentID int, refs []int, entries map[int]reusedTaskEntry) []metadataTaskGroup {
+	groups := make(map[task.Status]*metadataTaskGroup, len(refs))
+	latest := make(map[task.Status]int, len(refs))
+	order := make([]task.Status, 0, len(refs))
+	for _, id := range refs {
+		entry, ok := entries[id]
+		if !ok {
+			continue
+		}
+		group, ok := groups[entry.Status]
+		if !ok {
+			group = &metadataTaskGroup{
+				ParentID:  parentID,
+				Type:      string(tasks.KindScrape),
+				Status:    entry.Status,
+				Error:     entry.Error,
+				UpdatedAt: entry.UpdatedAt,
+			}
+			groups[entry.Status] = group
+			latest[entry.Status] = entry.ID
+			order = append(order, entry.Status)
+		}
+		group.Count++
+		if entry.Status == task.StatusQueued && entry.RetryAt != nil {
+			group.Retrying++
+		}
+		if entry.MetadataReady {
+			group.MetadataReady = true
+		}
+		if entry.UpdatedAt.After(group.UpdatedAt) ||
+			entry.UpdatedAt.Equal(group.UpdatedAt) && entry.ID > latest[entry.Status] {
+			group.UpdatedAt, group.Error = entry.UpdatedAt, entry.Error
+			latest[entry.Status] = entry.ID
+		}
+	}
+	result := make([]metadataTaskGroup, 0, len(groups))
+	for _, status := range order {
+		result = append(result, *groups[status])
+	}
+	return result
 }
 
 func queryMetadataGroups(ctx context.Context, database *ent.Client, parent string, filter *sql.Predicate) ([]metadataTaskGroup, error) {
@@ -215,7 +321,7 @@ func scanTaskInfoFrom(record *ent.Task, payload domain.ScanPayload) domain.TaskI
 // A queued scan takes the requested mode, widening incremental to full but never
 // narrowing it. A running scan is reused only when its work covers the request.
 // Callers hold the queue lock, so a queued scan cannot be claimed meanwhile.
-func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source domain.LibrarySource, rebuild, metadataOnly, incremental bool, reusable ...task.Status) (*ent.Task, error) {
+func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source domain.LibrarySource, rebuild, metadataOnly, incremental, folderCatalog bool, reusable ...task.Status) (*ent.Task, error) {
 	records, err := taskClient.Query().Where(
 		task.TypeEQ(string(tasks.KindScan)), task.StatusIn(reusable...),
 		func(selector *sql.Selector) {
@@ -238,17 +344,41 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 		if err != nil {
 			return nil, fmt.Errorf("read scan task %d: %w", record.ID, err)
 		}
+		// A completed scan may stay queued only to drain export cleanup; it
+		// cannot satisfy a new scan request.
+		if existing.Scan.Stage == "done" {
+			continue
+		}
 		if record.Status != task.StatusQueued {
-			if existing.MetadataOnly == metadataOnly && (incremental || !existing.Incremental) {
+			if existing.FolderCatalog == folderCatalog && existing.MetadataOnly == metadataOnly &&
+				(incremental || !existing.Incremental) {
 				return record, nil
 			}
 			continue
 		}
 		widened := existing.Incremental && incremental
-		if existing.MetadataOnly == metadataOnly && existing.Incremental == widened {
+		modeChanged := existing.FolderCatalog != folderCatalog
+		if existing.MetadataOnly == metadataOnly && existing.Incremental == widened && !modeChanged {
 			return record, nil
 		}
-		existing.MetadataOnly, existing.Incremental = metadataOnly, widened
+		if modeChanged || !incremental && existing.Incremental {
+			// Switching scan mode or widening a paused incremental scan to a
+			// full scan must restart from the root instead of resuming an
+			// incompatible checkpoint.
+			existing.ScanID = ""
+			existing.Checkpoint = ""
+			existing.Scan = domain.ScanProgress{Stage: "queued", CurrentPath: source.Directory.Path}
+			existing.ReusedTasks = nil
+			existing.ObsoleteCodes = nil
+			existing.RemovedCodes = nil
+			existing.ExportedCodes = nil
+		}
+		existing.MetadataOnly, existing.FolderCatalog = metadataOnly, folderCatalog
+		if modeChanged {
+			existing.Incremental = incremental
+		} else {
+			existing.Incremental = widened
+		}
 		encoded, err := tasks.EncodePayload(existing)
 		if err != nil {
 			return nil, err
@@ -261,7 +391,8 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 	}
 	payload, err := tasks.EncodePayload(domain.ScanPayload{
 		Source: source, Rebuild: rebuild, MetadataOnly: metadataOnly, Incremental: incremental,
-		Scan: domain.ScanProgress{Stage: "queued", CurrentPath: source.Directory.Path},
+		FolderCatalog: folderCatalog,
+		Scan:          domain.ScanProgress{Stage: "queued", CurrentPath: source.Directory.Path},
 	})
 	if err != nil {
 		return nil, err
@@ -282,12 +413,24 @@ func (s *Service) EnqueueScan(ctx context.Context, source domain.LibrarySource) 
 // EnqueueScanMode queues a scan that either auto-completes metadata or keeps
 // only the local data.
 func (s *Service) EnqueueScanMode(ctx context.Context, source domain.LibrarySource, metadataOnly bool) (domain.TaskInfo, error) {
-	return s.enqueueScanWith(ctx, source, false, metadataOnly, false, task.StatusQueued, task.StatusRunning)
+	return s.enqueueScanWith(ctx, source, false, metadataOnly, false, false, task.StatusQueued, task.StatusRunning)
 }
 
 // EnqueueSyncMode queues an incremental scan that only completes pending movies.
 func (s *Service) EnqueueSyncMode(ctx context.Context, source domain.LibrarySource, metadataOnly bool) (domain.TaskInfo, error) {
-	return s.enqueueScanWith(ctx, source, false, metadataOnly, true, task.StatusQueued, task.StatusRunning)
+	return s.enqueueScanWith(ctx, source, false, metadataOnly, true, false, task.StatusQueued, task.StatusRunning)
+}
+
+// EnqueueCatalogScan queues a root-folder discovery scan for a cloud source.
+func (s *Service) EnqueueCatalogScan(ctx context.Context, source domain.LibrarySource, rebuild bool, reusable ...task.Status) (domain.TaskInfo, error) {
+	return s.enqueueScanWith(ctx, source, rebuild, false, false, true, reusable...)
+}
+
+// EnqueueCatalogSync queues the startup/source-change variant of the catalog
+// scan: it still discovers folders from the root but only enqueues metadata
+// work for pending movies.
+func (s *Service) EnqueueCatalogSync(ctx context.Context, source domain.LibrarySource, reusable ...task.Status) (domain.TaskInfo, error) {
+	return s.enqueueScanWith(ctx, source, false, false, true, true, reusable...)
 }
 
 // EnqueueFreshScan queues a full scan that observes the current mount. Only a
@@ -295,19 +438,19 @@ func (s *Service) EnqueueSyncMode(ctx context.Context, source domain.LibrarySour
 // against an earlier mount of the same directory and is about to fail its
 // source check.
 func (s *Service) EnqueueFreshScan(ctx context.Context, source domain.LibrarySource) (domain.TaskInfo, error) {
-	return s.enqueueScan(ctx, source, false, task.StatusQueued)
+	return s.EnqueueCatalogScan(ctx, source, false, task.StatusQueued)
 }
 
 func (s *Service) enqueueScan(ctx context.Context, source domain.LibrarySource, rebuild bool, reusable ...task.Status) (domain.TaskInfo, error) {
-	return s.enqueueScanWith(ctx, source, rebuild, false, false, reusable...)
+	return s.enqueueScanWith(ctx, source, rebuild, false, false, false, reusable...)
 }
 
-func (s *Service) enqueueScanWith(ctx context.Context, source domain.LibrarySource, rebuild, metadataOnly, incremental bool, reusable ...task.Status) (domain.TaskInfo, error) {
+func (s *Service) enqueueScanWith(ctx context.Context, source domain.LibrarySource, rebuild, metadataOnly, incremental, folderCatalog bool, reusable ...task.Status) (domain.TaskInfo, error) {
 	if err := s.tasks.Queue().Lock(ctx); err != nil {
 		return domain.TaskInfo{}, err
 	}
 	defer s.tasks.Queue().Unlock()
-	record, err := ensureScanTask(ctx, s.database.Task, source, rebuild, metadataOnly, incremental, reusable...)
+	record, err := ensureScanTask(ctx, s.database.Task, source, rebuild, metadataOnly, incremental, folderCatalog, reusable...)
 	if err != nil {
 		return domain.TaskInfo{}, err
 	}

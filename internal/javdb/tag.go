@@ -9,6 +9,16 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
+type wireTagsData struct {
+	Tags []wireTagCategory `json:"tags"`
+}
+
+type wireTagCategory struct {
+	ID   string    `json:"category_id"`
+	Name string    `json:"category"`
+	Tags []wireTag `json:"tags"`
+}
+
 // Tags fetches the Traditional Chinese taxonomy.
 func (c *Client) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCategory, error) {
 	code, ok := zoneCodes[zone]

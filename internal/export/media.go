@@ -97,6 +97,9 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	}
 
 	// 2. Write NFO file SECOND
+	// Emby merges -cdN files into one movie whose main item is -cd1.strm and only
+	// looks for a same-name NFO or movie.nfo, never the bare code NFO. Write both
+	// names so single-file and multi-part exports work in Emby, Jellyfin and Kodi.
 	doc.Thumbs = []nfo.Thumb{{Aspect: "poster", Path: posterName}}
 	doc.Fanart = fanartName
 	nfoBody, err := nfo.Encode(doc)
@@ -106,6 +109,11 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	for dir, name := range directories {
 		if err := write(filepath.Join(dir, name+".nfo"), nfoBody); err != nil {
 			return changed, fmt.Errorf("write nfo file: %w", err)
+		}
+		if !strings.EqualFold(name, "movie") {
+			if err := write(filepath.Join(dir, "movie.nfo"), nfoBody); err != nil {
+				return changed, fmt.Errorf("write movie.nfo alias: %w", err)
+			}
 		}
 	}
 	for _, video := range plan {

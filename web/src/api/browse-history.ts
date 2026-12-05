@@ -10,13 +10,11 @@ import {
 import { useEffect } from 'react'
 
 import { ApiError, apiGet, apiPost } from '@/api/client'
+import { browseHistoryKeys } from '@/api/keys'
 
 const viewedPath = '/api/discover/viewed'
 const maxViewedMovies = 5000
-export const browseHistoryKeys = {
-  viewed: ['browse-history', 'viewed'] as const,
-  record: (id: string) => ['browse-history', 'record', id] as const
-}
+export { browseHistoryKeys }
 
 function retryHistory(failures: number, error: Error) {
   return failures < 2 && !(error instanceof ApiError && error.status < 500)
@@ -42,7 +40,7 @@ export const viewedMoviesOptions = queryOptions({
 export function recordMovieViewOptions(client: QueryClient, id: string) {
   return mutationOptions({
     mutationKey: browseHistoryKeys.record(id),
-    mutationFn: () => apiPost<null>(viewedPath, { ids: [id] }),
+    mutationFn: () => apiPost<void>(viewedPath, { ids: [id] }),
     retry: retryHistory,
     onSuccess: () => {
       const updatedAt = client.getQueryState(browseHistoryKeys.viewed)?.dataUpdatedAt ?? 0
@@ -57,16 +55,24 @@ export function recordMovieViewOptions(client: QueryClient, id: string) {
   })
 }
 
+// One index per data version, shared by every card observer: a stable select
+// keeps lookups O(1) without rebuilding a Set in each card on every change.
+let viewedIdIndex: { ids: string[]; set: Set<string> } | undefined
+function selectViewedIds(ids: string[]) {
+  if (viewedIdIndex?.ids !== ids) viewedIdIndex = { ids, set: new Set(ids) }
+  return viewedIdIndex.set
+}
+
 export function useIsMovieViewed(id?: string): boolean {
   const cleanID = id?.trim() ?? ''
-  const viewed = useQuery({ ...viewedMoviesOptions, select: ids => ids.includes(cleanID) })
+  const viewed = useQuery({ ...viewedMoviesOptions, select: selectViewedIds })
   // Pending mutations provide the optimistic badge without changing server data.
   // A failed write disappears naturally, without rolling back another movie's view.
   const pending = useMutationState({
     filters: { mutationKey: browseHistoryKeys.record(cleanID), exact: true, status: 'pending' },
     select: () => true
   })
-  return !!cleanID && (viewed.data === true || pending.length > 0)
+  return !!cleanID && (viewed.data?.has(cleanID) === true || pending.length > 0)
 }
 
 export function useRecordMovieView(id: string): void {

@@ -16,7 +16,7 @@ export const Route = createFileRoute('/discover_/search')({
   component: MetadataSearchRoute,
   errorComponent: () => (
     <AppPage>
-      <PageBackButton />
+      <PageBackButton fallback="/discover" />
       <ErrorState message="搜索条件无效" />
     </AppPage>
   )

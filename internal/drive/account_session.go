@@ -11,7 +11,7 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-// accountSession is a 115 account session backed by the account registry, with
+// accountSession is a storage account session backed by the account registry, with
 // its own token cache/refresh and credential/authorization version guards.
 type accountSession struct {
 	drive       *Drive
@@ -27,16 +27,11 @@ func (s *accountSession) Source() domain.LibrarySource { return s.source }
 
 func (s *accountSession) AuthorizationVersion() uint64 { return s.authVersion }
 
-// checkSource rejects reads tied to an older login or mount.
-func (s *accountSession) checkSource(ctx context.Context) error {
-	if s.drive.accountAuthVersion(s.accountID) != s.authVersion {
-		return ErrSourceChanged
-	}
-	source, ok, err := s.drive.Mount(ctx, s.accountID)
-	if err != nil {
-		return err
-	}
-	if !ok || source.Directory.ID != s.source.Directory.ID {
+// checkSource rejects reads tied to an older login or mount. Mount changes bump
+// the in-memory authorization version after the row is written, so a matching
+// version keeps the session's source snapshot current without a second read.
+func (s *accountSession) checkSource() error {
+	if s.drive.AuthorizationVersion(s.accountID) != s.authVersion {
 		return ErrSourceChanged
 	}
 	return nil
@@ -132,12 +127,12 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 }
 
 // readAccount discards read results from a replaced account/mount while keeping
-// token refresh independent of the authorization version. The initial source
-// check and token read share one account row; the check after the request still
-// detects a mount replaced while it was in flight.
+// token refresh independent of the authorization version. The source check and
+// token read share one account row; the check after the request only compares
+// the in-memory authorization version, so no second row is read.
 func readAccount[T any](ctx context.Context, s *accountSession, request func(string) (T, error)) (T, error) {
 	var zero T
-	if s.drive.accountAuthVersion(s.accountID) != s.authVersion {
+	if s.drive.AuthorizationVersion(s.accountID) != s.authVersion {
 		return zero, ErrSourceChanged
 	}
 	record, err := s.drive.accountRecord(ctx, s.accountID)
@@ -152,7 +147,7 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 	if err != nil {
 		return zero, err
 	}
-	if err := s.checkSource(ctx); err != nil {
+	if err := s.checkSource(); err != nil {
 		return zero, err
 	}
 	return value, nil
@@ -217,7 +212,7 @@ func (s *accountSession) DownloadURL(ctx context.Context, pickCode, userAgent st
 }
 
 func (s *accountSession) AddOffline(ctx context.Context, magnet string) (string, error) {
-	if err := s.checkSource(ctx); err != nil {
+	if err := s.checkSource(); err != nil {
 		return "", err
 	}
 	return accountWithToken(ctx, s, func(token string) (string, error) {
@@ -226,7 +221,7 @@ func (s *accountSession) AddOffline(ctx context.Context, magnet string) (string,
 }
 
 func (s *accountSession) RemoveOffline(ctx context.Context, hash string) error {
-	if err := s.checkSource(ctx); err != nil {
+	if err := s.checkSource(); err != nil {
 		return err
 	}
 	_, err := accountWithToken(ctx, s, func(token string) (struct{}, error) {
@@ -235,7 +230,7 @@ func (s *accountSession) RemoveOffline(ctx context.Context, hash string) error {
 	if err != nil {
 		return err
 	}
-	return s.checkSource(ctx)
+	return s.checkSource()
 }
 
 func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.OfflinePage, error) {
@@ -252,7 +247,9 @@ func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.Offlin
 		// Guangya's task list does not expose the target directory. All tasks
 		// observed through this session belong to the mounted source.
 		for i := range result.Tasks {
-			result.Tasks[i].DirectoryID = s.source.Directory.ID
+			if result.Tasks[i].DirectoryID == "" {
+				result.Tasks[i].DirectoryID = s.source.Directory.ID
+			}
 		}
 	}
 	return result, nil
@@ -267,7 +264,7 @@ func (s *accountSession) WithSource(ctx context.Context, fn func() error) error 
 		return err
 	}
 	defer s.drive.commit.Unlock()
-	if err := s.checkSource(ctx); err != nil {
+	if err := s.checkSource(); err != nil {
 		return err
 	}
 	return fn()

@@ -3,6 +3,7 @@ import type { DiscoverMovie } from '@/api/discover'
 import type { MovieIdentity } from '@/api/movie-states'
 import { useMovieState } from '@/api/movie-states'
 import { Badge } from '@/components/ui/badge'
+import { providerLabel } from '@/lib/source'
 import { isSubtitleLocalizationTag } from '@/lib/subtitle-tags'
 
 export function MovieSubtitleBadge({
@@ -57,4 +58,26 @@ export function MovieStateBadge({
     return <Badge variant="success">已浏览</Badge>
   }
   return null
+}
+
+/** Source and quality badges shared by the library card and the player info. */
+export function LibraryMovieBadges({
+  movie
+}: {
+  movie: {
+    source?: string
+    has_subtitle?: boolean
+    has_uncensored?: boolean
+    has_cracked?: boolean
+  }
+}) {
+  return (
+    <>
+      {movie.source === '115' || movie.source === 'guangya' || movie.source === 'pikpak' ? (
+        <Badge variant="frosted">{providerLabel(movie.source)}</Badge>
+      ) : null}
+      {movie.has_subtitle ? <Badge variant="frosted">中文</Badge> : null}
+      {movie.has_uncensored || movie.has_cracked ? <Badge variant="frosted">无码</Badge> : null}
+    </>
+  )
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -14,9 +15,9 @@ import (
 
 // The catalogue owns its clients and cache; this adapter does not close them.
 type JavDBCatalogue interface {
+	ResolveMovieID(context.Context, string) (string, error)
 	CatalogueDetail(context.Context, string) (domain.MovieDetail, error)
 	RefreshCatalogueDetail(context.Context, string) (domain.MovieDetail, error)
-	ResolveMovieID(context.Context, string) (string, error)
 	Media(context.Context, string) (domain.Media, error)
 }
 
@@ -31,7 +32,7 @@ func (s *JavDB) Media(ctx context.Context, url string) (domain.Media, error) {
 
 func (s *JavDB) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
-	id := ref.JavDBID
+	id := strings.TrimSpace(ref.JavDBID)
 	if id == "" {
 		var err error
 		id, err = s.catalogue.ResolveMovieID(ctx, code)

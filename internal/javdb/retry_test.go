@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,12 +29,11 @@ func TestTransportReadsRetryAfter(t *testing.T) {
 	}
 }
 
-func TestClientRetries429OnSameRoute(t *testing.T) {
+func TestClientRetries429(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		var calls []time.Duration
-		client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
-		client.current.Store(&routeState{transport: retryTransport(func() error {
+		client := &Client{limiter: rate.NewLimiter(rate.Inf, 1), transport: retryTransport(func() error {
 			calls = append(calls, time.Since(start))
 			if len(calls) == 1 {
 				return &HTTPError{StatusCode: 429, RetryAfter: 5 * time.Second}
@@ -44,11 +42,7 @@ func TestClientRetries429OnSameRoute(t *testing.T) {
 				return &HTTPError{StatusCode: 429, RetryAfter: 2 * time.Second}
 			}
 			return nil
-		})})
-		client.selector = func(context.Context, routeSelection) (*routeState, error) {
-			t.Fatal("429 caused route failover")
-			return nil, nil
-		}
+		})}
 		if err := client.getJSON(t.Context(), "/test", nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -64,8 +58,7 @@ func TestClientLimits429RetriesAndHonorsLongCooldown(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := 0
 				start := time.Now()
-				client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
-				client.current.Store(&routeState{transport: retryTransport(func() error { calls++; return &HTTPError{StatusCode: 429, RetryAfter: delay} })})
+				client := &Client{limiter: rate.NewLimiter(rate.Inf, 1), transport: retryTransport(func() error { calls++; return &HTTPError{StatusCode: 429, RetryAfter: delay} })}
 				var response *HTTPError
 				if err := client.getJSON(t.Context(), "/test", nil, nil); !errors.As(err, &response) || response.StatusCode != 429 {
 					t.Fatalf("limit error = %v", err)
@@ -91,7 +84,7 @@ func TestClientCooldownIsSharedExtendedAndCancelable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &Client{limiter: rate.NewLimiter(rate.Every(time.Second), 1)}
 		calls := make(chan time.Time, 4)
-		client.current.Store(&routeState{transport: retryTransport(func() error { calls <- time.Now(); return nil })})
+		client.transport = retryTransport(func() error { calls <- time.Now(); return nil })
 		start := time.Now()
 		client.deferRequests(10 * time.Second)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -130,17 +123,17 @@ func TestClientRechecksCooldownAfterWaitingForRateToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &Client{limiter: rate.NewLimiter(rate.Every(time.Second), 1)}
 		calls := make(chan time.Time, 4)
-		var count atomic.Int32
+		count := 0
 		start := time.Now()
-		client.current.Store(&routeState{transport: retryTransport(func() error {
-			attempt := count.Add(1)
+		client.transport = retryTransport(func() error {
+			count++
 			calls <- time.Now()
-			if attempt == 1 {
+			if count == 1 {
 				time.Sleep(100 * time.Millisecond)
 				return &HTTPError{StatusCode: 429, RetryAfter: 10 * time.Second}
 			}
 			return nil
-		})})
+		})
 		finished := make(chan error, 2)
 		for range 2 {
 			go func() { finished <- client.getJSON(t.Context(), "/test", nil, nil) }()

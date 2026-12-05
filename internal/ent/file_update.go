@@ -51,6 +51,20 @@ func (_u *FileUpdate) SetNillableFileID(v *string) *FileUpdate {
 	return _u
 }
 
+// SetIsFolder sets the "is_folder" field.
+func (_u *FileUpdate) SetIsFolder(v bool) *FileUpdate {
+	_u.mutation.SetIsFolder(v)
+	return _u
+}
+
+// SetNillableIsFolder sets the "is_folder" field if the given value is not nil.
+func (_u *FileUpdate) SetNillableIsFolder(v *bool) *FileUpdate {
+	if v != nil {
+		_u.SetIsFolder(*v)
+	}
+	return _u
+}
+
 // SetPickCode sets the "pick_code" field.
 func (_u *FileUpdate) SetPickCode(v string) *FileUpdate {
 	_u.mutation.SetPickCode(v)
@@ -333,6 +347,9 @@ func (_u *FileUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.FileID(); ok {
 		_spec.SetField(file.FieldFileID, field.TypeString, value)
 	}
+	if value, ok := _u.mutation.IsFolder(); ok {
+		_spec.SetField(file.FieldIsFolder, field.TypeBool, value)
+	}
 	if value, ok := _u.mutation.PickCode(); ok {
 		_spec.SetField(file.FieldPickCode, field.TypeString, value)
 	}
@@ -445,6 +462,20 @@ func (_u *FileUpdateOne) SetFileID(v string) *FileUpdateOne {
 func (_u *FileUpdateOne) SetNillableFileID(v *string) *FileUpdateOne {
 	if v != nil {
 		_u.SetFileID(*v)
+	}
+	return _u
+}
+
+// SetIsFolder sets the "is_folder" field.
+func (_u *FileUpdateOne) SetIsFolder(v bool) *FileUpdateOne {
+	_u.mutation.SetIsFolder(v)
+	return _u
+}
+
+// SetNillableIsFolder sets the "is_folder" field if the given value is not nil.
+func (_u *FileUpdateOne) SetNillableIsFolder(v *bool) *FileUpdateOne {
+	if v != nil {
+		_u.SetIsFolder(*v)
 	}
 	return _u
 }
@@ -760,6 +791,9 @@ func (_u *FileUpdateOne) sqlSave(ctx context.Context) (_node *File, err error) {
 	}
 	if value, ok := _u.mutation.FileID(); ok {
 		_spec.SetField(file.FieldFileID, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.IsFolder(); ok {
+		_spec.SetField(file.FieldIsFolder, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.PickCode(); ok {
 		_spec.SetField(file.FieldPickCode, field.TypeString, value)

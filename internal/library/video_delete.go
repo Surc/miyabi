@@ -31,13 +31,16 @@ func (s *Service) DeleteMovieVideo(ctx context.Context, movieID, videoID int) (V
 		return VideoDeletion{}, err
 	}
 	defer s.scanLock.Unlock()
-	mounts := s.mountList(ctx)
+	mounts, err := s.mountList(ctx)
+	if err != nil {
+		return VideoDeletion{}, err
+	}
 	scope := cloudFileScopeProvider(mounts, drive.Provider115)
 	if scope == nil {
 		return VideoDeletion{}, domain.E(domain.KindNotFound, "视频不在当前 115 媒体库中", nil)
 	}
 	var result VideoDeletion
-	err := s.exportMgr.WithConfig(func(cfg export.Config) error {
+	err = s.exportMgr.WithConfig(func(cfg export.Config) error {
 		record, err := s.database.Movie.Query().Where(movie.IDEQ(movieID), movie.HasFilesWith(scope, file.IDEQ(videoID))).
 			WithFiles(func(q *ent.FileQuery) { q.Where(fileScope(mounts)) }).Only(ctx)
 		if ent.IsNotFound(err) {

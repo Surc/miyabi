@@ -18,34 +18,15 @@ const (
 	defaultBurst     = 1
 )
 
-// Options configures the JavDB App API client.
+// apiBaseURL is the only JavDB host used for the App API and public pages.
+// It is a variable so tests can point the fixed-host client at a local server.
+var apiBaseURL = "https://javdb.com"
+
+// Options configures the anonymous JavDB App API client.
 type Options struct {
-	CachedHost    string
-	CachedLatency time.Duration
-	DeviceUUID    string
-	Proxy         *netx.ProxyManager
-	Timeout       time.Duration
-}
-
-// RouteStatus describes the currently selected API route.
-type RouteStatus struct {
-	Host       string
-	Latency    time.Duration
-	Candidates []RouteCandidate
-}
-
-type RouteAvailability string
-
-const (
-	RouteUntested    RouteAvailability = "untested"
-	RouteAvailable   RouteAvailability = "available"
-	RouteUnavailable RouteAvailability = "unavailable"
-)
-
-type RouteCandidate struct {
-	Host    string
-	Latency time.Duration
-	Status  RouteAvailability
+	DeviceUUID string
+	Proxy      *netx.ProxyManager
+	Timeout    time.Duration
 }
 
 // APIError is returned when JavDB responds with success: 0.
@@ -73,12 +54,11 @@ func (e *APIError) Is(target error) bool {
 	if target == ErrAccountDisabled {
 		return e.Action == "AccountDisabled" || disabledMessage(e.Message)
 	}
-	if target != ErrLoginRequired {
-		return false
-	}
-	switch e.Action {
-	case "JWTVerificationError", "Unauthorized", "LoginRequired", "TokenInvalid", "TokenExpired":
-		return true
+	if target == ErrLoginRequired {
+		switch e.Action {
+		case "JWTVerificationError", "Unauthorized", "LoginRequired", "TokenInvalid", "TokenExpired":
+			return true
+		}
 	}
 	return false
 }

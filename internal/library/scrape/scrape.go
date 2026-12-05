@@ -34,6 +34,7 @@ type MetadataPayload struct {
 	JavDBID         string               `json:"javdb_id,omitempty"`
 	SelectedJavDBID string               `json:"selected_javdb_id,omitempty"`
 	ManualCode      string               `json:"manual_code,omitempty"`
+	FemaleCast      []string             `json:"female_cast,omitempty"`
 }
 
 // Payload holds the checkpoints of one movie scraping workflow.
@@ -71,7 +72,7 @@ type SubtitleExporter interface {
 
 // ActorMerger merges same-person actor rows discovered during a movie scrape.
 type ActorMerger interface {
-	MergeMovieCrossLanguage(ctx context.Context, movieID int) (int, error)
+	MergeMovieCrossLanguage(ctx context.Context, movieID int, femaleCast []string) (int, error)
 }
 
 const (
@@ -292,7 +293,7 @@ func (service *Service) prepareMetadata(ctx context.Context, commit func(func(*e
 		service.notifier.NotifyLibraryChanged()
 	}
 	if service.merger != nil {
-		if _, err := service.merger.MergeMovieCrossLanguage(ctx, input.MovieID); err != nil {
+		if _, err := service.merger.MergeMovieCrossLanguage(ctx, input.MovieID, input.FemaleCast); err != nil {
 			slog.WarnContext(ctx, "merge cross-language actors failed", "movie_id", input.MovieID, "error", err)
 		}
 	}
@@ -363,6 +364,29 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 		Order(ent.Asc(file.FieldParentID), ent.Asc(file.FieldFileID)).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load movie file directories: %w", err)
+	}
+	hasFolder := false
+	for _, entry := range files {
+		if entry.IsFolder {
+			hasFolder = true
+			break
+		}
+	}
+	if hasFolder {
+		for _, entry := range files {
+			if !entry.IsFolder {
+				continue
+			}
+			if _, err := drive.ResolveFolder(ctx, sess, input.Source, input.MovieID, entry.FileID, entry.Path); err != nil {
+				return nil, err
+			}
+		}
+		files, err = service.db.File.Query().
+			Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID), file.IsFolderEQ(false)).
+			Order(ent.Asc(file.FieldParentID), ent.Asc(file.FieldFileID)).All(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reload resolved movie files: %w", err)
+		}
 	}
 	if len(files) == 0 {
 		return nil, domain.E(domain.KindNotFound, "影片已没有媒体文件，请重新扫描", nil)
@@ -495,6 +519,7 @@ func (service *Service) resolveMetadata(ctx context.Context, input *Payload) err
 	if input.SelectedJavDBID != "" && (result.Detail.ID != input.SelectedJavDBID || !codeid.IsFormatEquivalent(result.Detail.Code, input.Code)) {
 		return domain.E(domain.KindConflict, "所选 JavDB 条目与当前影片番号不符", nil)
 	}
+	input.FemaleCast = result.FemaleCast
 	input.Document = DetailNFO(result.Detail)
 	input.Document.Images = result.Images
 	input.Code = codeid.Normalize(input.Document.Code)

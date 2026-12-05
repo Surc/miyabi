@@ -17,9 +17,18 @@ func (s unexpectedLocalState) Source(context.Context) *domain.LibrarySource {
 	return nil
 }
 
+func TestProjectMetadataDetailNormalizesRatingToTen(t *testing.T) {
+	detail := ProjectMetadataDetail(domain.MovieMetadata{Detail: domain.MovieDetail{Movie: domain.Movie{
+		Code: "SSIS-001", Title: "Title", Rating: 4.2, RatingMax: 5, RatingSource: "fanza",
+	}}})
+	if detail.Rating != 8.4 || detail.RatingMax != 10 || detail.RatingSource != "fanza" {
+		t.Fatalf("rating = %v/%v source=%q", detail.Rating, detail.RatingMax, detail.RatingSource)
+	}
+}
+
 func TestCatalogueMetadataDoesNotReadLocalState(t *testing.T) {
 	provider := &stubProviderWithMagnets{movies: []domain.Movie{{ID: "movie-1", Code: "SSIS-001"}}}
-	service := newService(nil, provider, nil, unexpectedLocalState{t: t}, persistedRoute{}, nil)
+	service := newService(nil, provider, nil, unexpectedLocalState{t: t}, nil)
 	defer service.Close()
 	if movies, err := service.Browse(t.Context(), domain.BrowseOptions{}); err != nil || len(movies) != 1 || movies[0].ID != "SSIS-001" {
 		t.Fatalf("browse = %+v, %v", movies, err)

@@ -15,7 +15,11 @@ type ScanPayload struct {
 	JavDBID       string        `json:"javdb_id,omitempty"`
 	// MetadataOnly keeps local scans from auto-completing metadata from sources.
 	MetadataOnly bool `json:"metadata_only,omitempty"`
-	// Incremental limits metadata work to still-pending movies.
+	// FolderCatalog discovers movie folders from the root listing and defers
+	// their file contents until playback, export, or a targeted scan.
+	FolderCatalog bool `json:"folder_catalog,omitempty"`
+	// Incremental skips directories that already have indexed files and limits
+	// metadata work to still-pending movies.
 	Incremental bool `json:"incremental,omitempty"`
 	// BulkRescrape marks the parent workflow created by the bulk failed-movie retry.
 	BulkRescrape bool   `json:"bulk_rescrape,omitempty"`
@@ -24,6 +28,10 @@ type ScanPayload struct {
 	ReusedTasks []int `json:"reused_tasks,omitempty"`
 	// ObsoleteCodes survives chunk commits until reassigned exports are cleaned.
 	ObsoleteCodes []string `json:"obsolete_codes,omitempty"`
+	// RemovedCodes names movies deleted by reconciliation whose Emby exports
+	// still need removal. It is saved with the removal transaction and cleared
+	// only after the cleanup succeeds, so a failed removal is retried.
+	RemovedCodes []string `json:"removed_codes,omitempty"`
 	// ExportedCodes names exports reconciliation rewrote. It survives a failed
 	// commit, whose retry finds the files complete, until Emby is notified.
 	ExportedCodes []string `json:"exported_codes,omitempty"`

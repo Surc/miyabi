@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -26,9 +25,8 @@ func (s *Service) javdbCommentPage(ctx context.Context, id string, page int) (do
 			domain.E(domain.KindUpstream, "当前 JavDB 客户端不支持评论", nil)
 	}
 	key := fmt.Sprintf("%s:%d", id, page)
-	return cachedJavDB(ctx, s, s.javdbComments, key, func(ctx context.Context) (domain.MovieComments, time.Duration, error) {
-		comments, err := reader.MovieComments(ctx, id, page)
-		return comments, 0, err
+	return s.javdbComments.getDefault(ctx, key, func(ctx context.Context) (domain.MovieComments, error) {
+		return reader.MovieComments(ctx, id, page)
 	})
 }
 

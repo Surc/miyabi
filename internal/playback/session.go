@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,20 +26,29 @@ type mediaSpec struct {
 }
 
 type playSession struct {
-	id        string
-	source    domain.LibrarySource
-	ctx       context.Context
-	cancel    context.CancelFunc
-	timer     *time.Timer
+	id          string
+	source      domain.LibrarySource
+	authVersion uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+	timer       *time.Timer
+	// mu guards resources and byURL. It is per session so rewriting a large
+	// playlist only blocks that session's own stream requests, not every session.
+	mu        sync.Mutex
 	resources []playResource
 	byURL     map[string]int
 	// proxySegments relays HLS segment bytes through this server (same-origin) so
-	// browser MSE isn't blocked by the 115 CDN's fixed CORS origin.
+	// browser MSE isn't blocked by the upstream CDN's fixed CORS origin.
 	proxySegments bool
 }
 
-func (service *Service) createSession(source domain.LibrarySource, specs []mediaSpec) (Playback, error) {
-	session := &playSession{id: uuid.NewString(), source: source, byURL: make(map[string]int)}
+func (service *Service) createSession(source domain.LibrarySource, authVersion uint64, specs []mediaSpec) (Playback, error) {
+	session := &playSession{
+		id:          uuid.NewString(),
+		source:      source,
+		authVersion: authVersion,
+		byURL:       make(map[string]int),
+	}
 	for _, spec := range specs {
 		if spec.playlist {
 			session.proxySegments = true
@@ -48,7 +58,7 @@ func (service *Service) createSession(source domain.LibrarySource, specs []media
 	for _, spec := range specs {
 		address, err := url.Parse(spec.address)
 		if err != nil {
-			return Playback{}, fmt.Errorf("115 returned an invalid playback URL")
+			return Playback{}, fmt.Errorf("provider returned an invalid playback URL")
 		}
 		local, err := session.register(address, spec.playlist)
 		if err != nil {
@@ -65,13 +75,15 @@ func (service *Service) createSession(source domain.LibrarySource, specs []media
 	return result, nil
 }
 
-// Only URLs returned by 115 or referenced by its playlists become proxy resources.
+// Only URLs returned by the provider or referenced by its playlists become proxy resources.
 // The browser receives opaque local paths, never signed upstream URLs.
 func (session *playSession) register(address *url.URL, playlist bool) (string, error) {
 	if (address.Scheme != "https" && address.Scheme != "http") || address.Host == "" || address.User != nil {
-		return "", fmt.Errorf("115 returned an unsupported media URL")
+		return "", fmt.Errorf("provider returned an unsupported media URL")
 	}
 	key := address.String()
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	index, exists := session.byURL[key]
 	if !exists {
 		index = len(session.resources)
@@ -93,17 +105,22 @@ func (service *Service) Release(id string) {
 	}
 }
 
-func (service *Service) resource(ctx context.Context, id string, index int) (*playSession, playResource, error) {
+func (service *Service) resource(id string, index int) (*playSession, playResource, error) {
 	service.mu.Lock()
 	session, exists := service.sessions[id]
-	if !exists || index < 0 || index >= len(session.resources) {
-		service.mu.Unlock()
+	service.mu.Unlock()
+	if !exists {
+		return nil, playResource{}, domain.E(domain.KindNotFound, "播放会话已结束，请重新播放", fs.ErrNotExist)
+	}
+	session.mu.Lock()
+	if index < 0 || index >= len(session.resources) {
+		session.mu.Unlock()
 		return nil, playResource{}, domain.E(domain.KindNotFound, "播放会话已结束，请重新播放", fs.ErrNotExist)
 	}
 	resource := session.resources[index]
-	service.mu.Unlock()
+	session.mu.Unlock()
 
-	if _, err := service.drive.OpenSource(ctx, session.source); err != nil {
+	if service.drive.AuthorizationVersion(session.source.AccountID) != session.authVersion {
 		service.Release(id)
 		return nil, playResource{}, domain.E(domain.KindNotFound, "登录账号或媒体目录已变更，请重新播放", fs.ErrNotExist)
 	}

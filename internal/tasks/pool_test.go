@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -20,6 +21,9 @@ type mockPoolQueue struct {
 	job            *Job
 	jobs           []*Job
 	finished       chan struct{}
+	onFinish       func(int, error)
+	failCalls      int
+	onFail         func(int, error)
 	recover        func(context.Context) error
 }
 
@@ -58,7 +62,22 @@ func (m *mockPoolQueue) Finish(ctx context.Context, id int, runErr error) error 
 	if m.finishAttempts <= m.finishFailures {
 		return errors.New("sqlite: database is locked (5)")
 	}
-	close(m.finished)
+	if m.onFinish != nil {
+		m.onFinish(id, runErr)
+	}
+	if m.finished != nil {
+		close(m.finished)
+	}
+	return nil
+}
+
+func (m *mockPoolQueue) Fail(ctx context.Context, id int, cause error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failCalls++
+	if m.onFail != nil {
+		m.onFail(id, cause)
+	}
 	return nil
 }
 
@@ -114,6 +133,123 @@ func TestPoolWorkerRetryOnDBError(t *testing.T) {
 	}
 	if mq.finishAttempts != 3 {
 		t.Fatalf("expected 3 finish attempts (2 failures + 1 success), got %d", mq.finishAttempts)
+	}
+}
+
+func TestPoolKeepsRunningWhenATaskTypeHasNoHandler(t *testing.T) {
+	prevDelay := poolRetryDelay
+	poolRetryDelay = 5 * time.Millisecond
+	defer func() { poolRetryDelay = prevDelay }()
+
+	type finishCall struct {
+		id  int
+		err error
+	}
+	finishes := make(chan finishCall, 2)
+	mq := &mockPoolQueue{
+		jobs:     []*Job{{ID: 1, Type: KindScan}, {ID: 2, Type: KindScrape}},
+		onFinish: func(id int, err error) { finishes <- finishCall{id: id, err: err} },
+	}
+	handled := make(chan struct{}, 1)
+	registry := NewRegistry()
+	registry.Register(NewHandler(KindScrape, func(context.Context, Job) error {
+		handled <- struct{}{}
+		return nil
+	}, nil))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pool := NewPool(mq, NewBus(), registry, []Kind{KindScan, KindScrape}, 1, logger)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- pool.Run(ctx) }()
+
+	next := func() finishCall {
+		t.Helper()
+		select {
+		case call := <-finishes:
+			return call
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for a task to finish")
+			return finishCall{}
+		}
+	}
+	first := next()
+	if first.id != 1 || first.err == nil || !strings.Contains(first.err.Error(), "no handler registered") {
+		t.Fatalf("unknown task type must fail permanently: %+v", first)
+	}
+	second := next()
+	if second.id != 2 || second.err != nil {
+		t.Fatalf("the pool must keep serving registered tasks: %+v", second)
+	}
+	select {
+	case <-handled:
+	default:
+		t.Fatal("registered handler did not run after the unknown task type")
+	}
+
+	cancel()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("expected nil error on pool shutdown, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pool to stop")
+	}
+}
+
+func TestPoolMarksTaskFailedWhenFinishKeepsFailing(t *testing.T) {
+	prevDelay := poolRetryDelay
+	poolRetryDelay = 5 * time.Millisecond
+	defer func() { poolRetryDelay = prevDelay }()
+
+	failed := make(chan error, 1)
+	mq := &mockPoolQueue{
+		job:            &Job{ID: 7, Type: KindScrape},
+		finishFailures: 1000,
+		onFail: func(id int, cause error) {
+			if id != 7 {
+				t.Errorf("failed task id = %d, want 7", id)
+			}
+			failed <- cause
+		},
+	}
+	handlerFailure := errors.New("fixture handler failure")
+	registry := NewRegistry()
+	registry.Register(NewHandler(KindScrape, func(context.Context, Job) error { return handlerFailure }, nil))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pool := NewPool(mq, NewBus(), registry, []Kind{KindScrape}, 1, logger)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- pool.Run(ctx) }()
+
+	select {
+	case cause := <-failed:
+		if !errors.Is(cause, handlerFailure) {
+			t.Fatalf("forced failure must join the handler error, got %v", cause)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the task to be failed")
+	}
+
+	mq.mu.Lock()
+	attempts, failCalls := mq.finishAttempts, mq.failCalls
+	mq.mu.Unlock()
+	if attempts != finishAttempts || failCalls != 1 {
+		t.Fatalf("finish attempts = %d, fail calls = %d; want %d and 1", attempts, failCalls, finishAttempts)
+	}
+
+	cancel()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("expected nil error on pool shutdown, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pool to stop")
 	}
 }
 

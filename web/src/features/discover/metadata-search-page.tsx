@@ -42,13 +42,13 @@ export function MetadataSearchPage({
 
   return (
     <AppPage>
-      <PageBackButton />
+      <PageBackButton fallback="/discover" />
       <PageHeader title={search.name} description={`${METADATA_LABELS[search.kind]}相关影片`}>
         {search.kind === 'tag' ? (
           <Select
             value={search.zone ?? 'all'}
-            onValueChange={value =>
-              onZoneChange(value === 'all' ? undefined : (value as JavDBZone))
+            onValueChange={(value: string | null) =>
+              onZoneChange(value && value !== 'all' ? (value as JavDBZone) : undefined)
             }
           >
             <SelectTrigger className="w-32">

@@ -78,7 +78,7 @@ func (service *Service) submit(ctx context.Context, sess drive.Session, hash, ed
 		return remote, nil
 	}
 	if remote.Status != pan.OfflineStatusDone && remote.Status != pan.OfflineStatusFailed {
-		return pan.OfflineTask{}, fmt.Errorf("115 returned unknown offline status %d", remote.Status)
+		return pan.OfflineTask{}, fmt.Errorf("provider returned unknown offline status %d", remote.Status)
 	}
 	if remote.FileID == "" {
 		return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘的历史任务未提供资源位置，请先在网盘客户端清理该任务记录", nil)
@@ -100,7 +100,7 @@ func (service *Service) submit(ctx context.Context, sess drive.Session, hash, ed
 		return remote, nil
 	}
 	if err := sess.RemoveOffline(ctx, remote.Hash); err != nil {
-		return pan.OfflineTask{}, fmt.Errorf("remove stale 115 task history: %w", err)
+		return pan.OfflineTask{}, fmt.Errorf("remove stale task history: %w", err)
 	}
 	cache.delete(remote.Hash)
 	infoHash, err = sess.AddOffline(ctx, uri)
@@ -156,7 +156,8 @@ func (service *Service) findRemoteTask(ctx context.Context, sess drive.Session, 
 		return remote, nil
 	}
 	if cache != nil {
-		// The provider reported a duplicate, so refresh a completed listing.
+		// The provider explicitly reported the task exists, so a prior complete listing
+		// cannot prove it absent.
 		cache.complete = false
 	}
 	remote, found, err := service.lookupRemoteTask(ctx, sess, hash, ed2kURI, cache)
@@ -206,7 +207,7 @@ func (service *Service) lookupRemoteTask(ctx context.Context, sess drive.Session
 		return found == nil, nil
 	})
 	if err != nil {
-		return pan.OfflineTask{}, false, fmt.Errorf("find 115 task: %w", err)
+		return pan.OfflineTask{}, false, fmt.Errorf("find task: %w", err)
 	}
 	if found != nil {
 		return *found, true, nil
@@ -220,7 +221,7 @@ func (service *Service) remoteHasVideo(ctx context.Context, sess drive.Session, 
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("check existing 115 resource: %w", err)
+		return false, fmt.Errorf("check existing resource: %w", err)
 	}
 	source := sess.Source()
 	if !drive.WithinSource(info, source) {

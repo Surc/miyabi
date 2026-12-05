@@ -9,6 +9,7 @@ import {
 
 import { apiDelete, apiGet, apiPost } from '@/api/client'
 import type { DiscoverMovieDetail } from '@/api/discover'
+import { libraryKeys } from '@/api/keys'
 import { movieStateKeys } from '@/api/movie-states'
 import { offlineKeys } from '@/api/offline'
 import { refreshQueries, updateIfCurrent } from '@/api/query-refresh'
@@ -69,7 +70,7 @@ export type LibraryFilterOptions = {
 export type BrowseLibraryParams = {
   q?: string
   sort?: 'recent' | 'rating' | 'release'
-  source?: '115' | 'guangya' | 'local'
+  source?: '115' | 'guangya' | 'pikpak' | 'local'
   status?: 'done' | 'pending' | 'failed'
   actorNames?: string[]
   makerNames?: string[]
@@ -78,21 +79,7 @@ export type BrowseLibraryParams = {
   limit?: number
 }
 
-export const libraryKeys = {
-  all: ['library'] as const,
-  detail: (id: number) => ['library', 'detail', id] as const,
-  movies: (page: number) => ['library', 'movies', page] as const,
-  browse: (params: BrowseLibraryParams) => ['library', 'browse', params] as const,
-  topRated: (limit: number) => ['library', 'top-rated', limit] as const,
-  filterOptions: ['library', 'filter-options'] as const,
-  // Lists that render card badges (finished, has_subtitle). Progress and
-  // subtitle changes refresh these instead of every library query.
-  cards: [
-    ['library', 'movies'],
-    ['library', 'browse'],
-    ['library', 'top-rated']
-  ] as const
-}
+export { libraryKeys }
 
 export type LibraryMovieDetail = Omit<DiscoverMovieDetail, 'release_status'> & {
   library_id: number
@@ -151,7 +138,7 @@ export function useLibraryMovie(id: number) {
   })
 }
 
-function libraryMoviesOptions(page: number) {
+export function libraryMoviesOptions(page: number) {
   return queryOptions({
     queryKey: libraryKeys.movies(page),
     queryFn: ({ signal }) =>
@@ -184,8 +171,8 @@ export function useRecentMovies() {
   return useQuery({ ...libraryMoviesOptions(1), select: selectRecentMovies })
 }
 
-export function useBrowseLibraryMovies(params: BrowseLibraryParams) {
-  return useQuery({
+export function browseLibraryMoviesOptions(params: BrowseLibraryParams) {
+  return queryOptions({
     queryKey: libraryKeys.browse(params),
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
@@ -205,6 +192,10 @@ export function useBrowseLibraryMovies(params: BrowseLibraryParams) {
         signal
       )
   })
+}
+
+export function useBrowseLibraryMovies(params: BrowseLibraryParams) {
+  return useQuery(browseLibraryMoviesOptions(params))
 }
 
 export function useLibraryFilterOptions() {
@@ -236,6 +227,7 @@ export function useRescrapeFailedMovies() {
   return useMutation({
     mutationFn: () =>
       apiPost<{ created: number; reused: number; skipped: number }>('/api/library/scrape-failed'),
+    meta: { errorTitle: '提交重新刮削失败' },
     onSuccess: () =>
       refreshQueries(queryClient, ...taskRefreshKeys(streamConnected), libraryKeys.all)
   })
@@ -243,7 +235,7 @@ export function useRescrapeFailedMovies() {
 
 export function useFailedRescrapeCount() {
   return useQuery({
-    queryKey: ['library', 'scrape-failed'] as const,
+    queryKey: libraryKeys.scrapeFailed,
     queryFn: ({ signal }) =>
       apiGet<{ count: number }>('/api/library/scrape-failed', undefined, signal),
     staleTime: 15_000
@@ -252,7 +244,7 @@ export function useFailedRescrapeCount() {
 
 export function useLibraryPending() {
   return useQuery({
-    queryKey: ['library', 'pending'] as const,
+    queryKey: libraryKeys.pending,
     queryFn: ({ signal }) => apiGet<{ count: number }>('/api/library/pending', undefined, signal),
     staleTime: 15_000
   })

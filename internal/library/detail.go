@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	actorprofiles "github.com/ppxb/miyabi/internal/actors"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/movie"
@@ -24,9 +25,16 @@ type MovieDetail struct {
 // Movie reads saved metadata within the same scope as the library list. Opening
 // a detail never resolves a catalogue identity or starts a scraping task.
 func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
-	mounts := s.mountList(ctx)
-	scope := fileScope(s.mergeSources(ctx, mounts))
-	record, err := s.detailRecord(ctx, id, scope)
+	mounts, err := s.mountList(ctx)
+	if err != nil {
+		return MovieDetail{}, err
+	}
+	sources, err := s.mergeSources(ctx, mounts)
+	if err != nil {
+		return MovieDetail{}, err
+	}
+	scope := fileScope(sources)
+	record, err := s.detailRecordInScope(ctx, id, scope)
 	if err != nil {
 		return MovieDetail{}, err
 	}
@@ -60,7 +68,13 @@ func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
 	for _, id := range doc.IDs {
 		detail.Sources = append(detail.Sources, domain.SourceID{Provider: id.Type, ID: id.Value})
 	}
-	for _, person := range doc.Actors {
+	// Sources spell one actress in several scripts (FANZA kanji, r18.dev
+	// romaji); fold them to one entry per actor profile, as the export does.
+	actors, err := actorprofiles.CanonicalActors(ctx, s.database, record.ID, doc.Actors)
+	if err != nil {
+		return MovieDetail{}, err
+	}
+	for _, person := range actors {
 		detail.Actors = append(detail.Actors, domain.Actor{Provider: person.Provider, ID: person.ID,
 			Name: person.Name, Gender: person.Gender})
 	}
@@ -88,8 +102,9 @@ func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
 	}
 	detail.HasPreview = len(detail.PreviewImages) > 0 || detail.PreviewVideo != ""
 	// Derive the display flags from indexed files and subtitles so they survive
-	// metadata rescrapes and match the library lists.
-	providers, mounted := sourceBadgeMaps(s.mergeSources(ctx, s.mountList(ctx)))
+	// metadata rescrapes and match the library lists. The sources loaded for the
+	// scope check are reused here instead of querying mounts a second time.
+	providers, mounted := sourceBadgeMaps(sources)
 	flags, err := movieflags.Load(ctx, s.database, []int{record.ID}, providers, mounted)
 	if err != nil {
 		return MovieDetail{}, err
@@ -102,7 +117,7 @@ func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
 }
 
 func (s *Service) Preview(ctx context.Context, id, index int) (domain.ImageCandidate, error) {
-	record, err := s.detailRecord(ctx, id, s.scope(ctx))
+	record, err := s.detailRecord(ctx, id, movie.FieldMetadata)
 	if err != nil {
 		return domain.ImageCandidate{}, err
 	}
@@ -113,9 +128,23 @@ func (s *Service) Preview(ctx context.Context, id, index int) (domain.ImageCandi
 	return candidates[index], nil
 }
 
-func (s *Service) detailRecord(ctx context.Context, id int, scope predicate.File) (*ent.Movie, error) {
-	record, err := s.database.Movie.Query().Where(movie.IDEQ(id), movie.HasFilesWith(scope)).
-		Only(ctx)
+func (s *Service) detailRecord(ctx context.Context, id int, fields ...string) (*ent.Movie, error) {
+	scope, err := s.scope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.detailRecordInScope(ctx, id, scope, fields...)
+}
+
+func (s *Service) detailRecordInScope(ctx context.Context, id int, scope predicate.File, fields ...string) (*ent.Movie, error) {
+	query := s.database.Movie.Query().Where(movie.IDEQ(id), movie.HasFilesWith(scope))
+	var record *ent.Movie
+	var err error
+	if len(fields) > 0 {
+		record, err = query.Select(fields...).Only(ctx)
+	} else {
+		record, err = query.Only(ctx)
+	}
 	if ent.IsNotFound(err) {
 		return nil, domain.E(domain.KindNotFound, "影片不在当前媒体库中", err)
 	}

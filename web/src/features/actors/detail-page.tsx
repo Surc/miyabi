@@ -1,7 +1,5 @@
-import { useCanGoBack, useRouter } from '@tanstack/react-router'
 import { useState } from 'react'
 import {
-  ArrowLeftIcon,
   CakeIcon,
   CalendarDaysIcon,
   CupSodaIcon,
@@ -14,15 +12,15 @@ import {
 } from 'lucide-react'
 
 import { useActorDetail } from '@/api/actors'
-import { imageURL } from '@/api/client'
+import { ActorAvatar } from '@/components/actor-avatar'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { MediaImage } from '@/components/media-image'
 import { MovieGridLayout } from '@/components/movie/movie-grid-layout'
 import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
+import { PageBackButton } from '@/components/page-back-button'
 import { StatList } from '@/components/stat-list'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -51,8 +49,6 @@ function ActorStats({ actor }: { actor: ReturnType<typeof useActorDetail>['data'
 export function ActorDetailPage({ actorKey }: { actorKey: string }) {
   const detail = useActorDetail(actorKey)
   const [playingId, setPlayingId] = useState<number | null>(null)
-  const router = useRouter()
-  const canGoBack = useCanGoBack()
   if (detail.isPending) {
     return (
       <AppPage>
@@ -93,7 +89,7 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
   }
 
   const actor = detail.data
-  const films = actor.films?.movies ?? []
+  const films = actor.films.movies
   const sourceLinks = actor.source_links?.length
     ? actor.source_links
     : actor.source_url
@@ -102,36 +98,17 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
 
   return (
     <AppPage>
-      <Button
-        type="button"
-        variant="ghost"
-        // History back keeps the catalog's search and page in the URL.
-        className="h-11 gap-2 self-start px-3 text-base"
-        onClick={() => {
-          if (canGoBack) router.history.back()
-          else void router.navigate({ to: '/actors', replace: true })
-        }}
-      >
-        <ArrowLeftIcon className="size-5" />
-        返回
-      </Button>
+      <PageBackButton fallback="/actors" />
 
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-        <Avatar className="size-32">
-          <AvatarImage
-            src={actor.avatar ? imageURL(actor.avatar) : undefined}
-            alt={actor.name}
-            loading="eager"
-          />
-          <AvatarFallback>{actor.name.slice(0, 1)}</AvatarFallback>
-        </Avatar>
+        <ActorAvatar className="size-32" name={actor.name} avatar={actor.avatar} />
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-4xl font-bold">{actor.name}</h1>
+            <h1 className="text-3xl font-bold">{actor.name}</h1>
             {actor.enriching ? <Badge variant="secondary">后台补全中</Badge> : null}
             <FollowButton actorKey={actor.key} />
           </div>
-          {actor.aliases?.length ? (
+          {actor.aliases.length ? (
             <p className="text-sm text-muted-foreground">{actor.aliases.join(' / ')}</p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -186,7 +163,7 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
 
       <h2 className="text-xl font-semibold">参演作品</h2>
       {films.length === 0 ? (
-        <EmptyState title="暂无参演作品" />
+        <EmptyState variant="inline" title="暂无参演作品" />
       ) : (
         <MovieGridLayout>
           {films.map(movie => (

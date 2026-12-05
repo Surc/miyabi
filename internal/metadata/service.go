@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type Source interface {
 	Supports(code string) bool
 	Fetch(context.Context, domain.MovieRef) (domain.MovieMetadata, error)
 	Media(context.Context, string) (domain.Media, error)
+	Policy() SourcePolicy
 }
 
 type Service struct {
@@ -66,25 +68,12 @@ func New(ctx context.Context, db *ent.Client, sources ...Source) (*Service, erro
 		s.settings = domain.MergeSourceToggles(settings, s.settings)
 	}
 	slices.SortStableFunc(s.settings, func(a, b domain.SourceToggle) int {
-		return cmp.Compare(sourceOrder(a.ID), sourceOrder(b.ID))
+		return cmp.Compare(s.order(a.ID), s.order(b.ID))
 	})
 	if err := s.validate(s.settings); err != nil {
 		return nil, err
 	}
 	return s, nil
-}
-
-func sourceOrder(id string) int {
-	switch id {
-	case "fanza":
-		return -2
-	case "javdb":
-		return -1
-	case "freejavbt":
-		return 1
-	default:
-		return 0
-	}
 }
 
 func (s *Service) Settings() []domain.SourceToggle {
@@ -98,7 +87,7 @@ func (s *Service) validate(settings []domain.SourceToggle) error {
 		return err
 	}
 	for i, item := range settings {
-		if i > 0 && sourceOrder(settings[i-1].ID) > sourceOrder(item.ID) {
+		if i > 0 && s.order(settings[i-1].ID) > s.order(item.ID) {
 			return domain.E(domain.KindInvalid, "FANZA 必须为首选来源", nil)
 		}
 	}
@@ -122,32 +111,36 @@ func (s *Service) UpdateSettings(ctx context.Context, settings []domain.SourceTo
 // merges the collected results in source order. No source is privileged; a
 // network failure never permits a weaker identity.
 func (s *Service) Resolve(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	return s.resolve(ctx, ref, nil)
+	return s.ResolveExcept(ctx, ref)
 }
 
-// ResolveExcept behaves like Resolve but skips the given source IDs, letting a
-// caller resolve detail without a particular provider (for example JavDB).
+// ResolveExcept resolves metadata without the named providers.
 func (s *Service) ResolveExcept(ctx context.Context, ref domain.MovieRef, excluded ...string) (domain.MovieMetadata, error) {
-	var skip map[string]bool
-	if len(excluded) > 0 {
-		skip = make(map[string]bool, len(excluded))
-		for _, id := range excluded {
-			skip[id] = true
-		}
-	}
-	return s.resolve(ctx, ref, skip)
-}
-
-func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[string]bool) (domain.MovieMetadata, error) {
 	settings := s.Settings()
+	if len(excluded) > 0 {
+		settings = slices.DeleteFunc(settings, func(setting domain.SourceToggle) bool {
+			return slices.Contains(excluded, setting.ID)
+		})
+	}
 	var failures []error
 	var failedSources []string
-	answered := false
+	var supplementalFailures []error
+	var supplementalSources []string
+	// Without an authoritative source nothing can confirm a title, so a
+	// supplemental outage still leaves the scrape retryable.
+	authoritative := false
+	for _, setting := range settings {
+		if setting.Enabled && s.authoritative(setting.ID) {
+			authoritative = true
+			break
+		}
+	}
 	for _, layer := range codeid.Layers(ref.Code) {
 		// Query every enabled source for this layer concurrently, then merge the
-		// collected results in source order. Waiting for all sources keeps latency
-		// near the slowest single source instead of summing them; fetch already
-		// bounds concurrency via singleflight + a capacity semaphore.
+		// collected results in source order. Authoritative sources always finish;
+		// best-effort supplemental sources are abandoned once the fields the
+		// detail page needs are already present.
+		prefetched := s.prefetchLayer(ctx, layer, ref.Refresh)
 		type outcome struct {
 			id     string
 			result domain.MovieMetadata
@@ -155,40 +148,95 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 			used   bool
 		}
 		outcomes := make([]outcome, len(settings))
-		var wg sync.WaitGroup
+		finished := make([]bool, len(settings))
+		completed := make(chan int, len(settings))
+		workCtx, cancelWork := context.WithCancel(ctx)
+		active := 0
+		remainingAuthoritative := 0
 		for i, setting := range settings {
-			if !setting.Enabled || skip[setting.ID] {
+			if !setting.Enabled {
 				continue
 			}
 			source := s.sources[setting.ID]
 			if source == nil {
 				continue
 			}
+			active++
+			if s.authoritative(setting.ID) {
+				remainingAuthoritative++
+			}
 			outcomes[i] = outcome{id: setting.ID, used: true}
-			wg.Add(1)
 			go func(index int, source Source) {
-				defer wg.Done()
-				result, err := s.resolveLayer(ctx, source, ref, layer)
+				result, err := s.resolveLayer(workCtx, source, ref, layer, prefetched)
 				outcomes[index].result = result
 				outcomes[index].err = err
+				completed <- index
 			}(i, source)
 		}
-		wg.Wait()
+		collect := func() domain.MovieMetadata {
+			var results []domain.MovieMetadata
+			for index, item := range outcomes {
+				if !finished[index] || !item.used || item.err != nil || item.result.Detail.Code == "" {
+					continue
+				}
+				results = append(results, item.result)
+			}
+			if len(results) == 0 {
+				return domain.MovieMetadata{}
+			}
+			return merge(results, s.plotFallback)
+		}
+		abandoned := false
+		for finishedCount := 0; finishedCount < active; finishedCount++ {
+			select {
+			case <-ctx.Done():
+				cancelWork()
+				return domain.MovieMetadata{}, ctx.Err()
+			case index := <-completed:
+				finished[index] = true
+				if s.authoritative(outcomes[index].id) {
+					remainingAuthoritative--
+				}
+				if !abandoned && !ref.Refresh && authoritative && active > 0 && remainingAuthoritative == 0 &&
+					metadataFieldsComplete(collect().Detail) {
+					abandoned = true
+					cancelWork()
+				}
+			}
+		}
+		cancelWork()
 		var results []domain.MovieMetadata
 		var confirmedCode string
+		var femaleCast []string
+		layerFailure := false
 		for _, item := range outcomes {
 			if !item.used {
 				continue
 			}
+			if abandoned && !s.authoritative(item.id) && item.err != nil {
+				// The source was cancelled after authoritative data was complete.
+				continue
+			}
 			if item.err != nil {
 				if errors.Is(item.err, ErrNotFound) {
-					answered = true
-				} else {
-					failures = append(failures, fmt.Errorf("%s: %w", item.id, item.err))
-					if !slices.Contains(failedSources, item.id) {
-						failedSources = append(failedSources, item.id)
-					}
+					continue
 				}
+				if !s.authoritative(item.id) && !errors.Is(item.err, ErrFC2VerificationRequired) {
+					// Supplemental sources are best effort: their outage must not
+					// hide a title another source carries, block a weaker code layer,
+					// or surface as a network failure the main sources did not have.
+					slog.WarnContext(ctx, "supplemental metadata source failed", "source", item.id, "error", item.err)
+					supplementalFailures = append(supplementalFailures, fmt.Errorf("%s: %w", item.id, item.err))
+					if !slices.Contains(supplementalSources, item.id) {
+						supplementalSources = append(supplementalSources, item.id)
+					}
+					continue
+				}
+				failures = append(failures, fmt.Errorf("%s: %w", item.id, item.err))
+				if !slices.Contains(failedSources, item.id) {
+					failedSources = append(failedSources, item.id)
+				}
+				layerFailure = true
 				continue
 			}
 			if code := item.result.Detail.Code; code != "" {
@@ -199,10 +247,20 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 				}
 			}
 			results = append(results, item.result)
+			if item.id == "avwho" {
+				// Keep the actress list even after actor names are deduplicated by merge.
+				femaleCast = slices.Clone(item.result.FemaleCast)
+			}
 		}
 		var merged domain.MovieMetadata
 		if len(results) > 0 {
-			merged = merge(results)
+			merged = merge(results, s.plotFallback)
+			merged.FemaleCast = femaleCast
+			if len(femaleCast) > 0 {
+				// avwho confirmed this cast: its actress list is authoritative, so
+				// drop other sources' wrong or duplicate actors from this movie.
+				merged.Detail.Actors = confirmedActors(merged.Detail.Actors, femaleCast)
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return domain.MovieMetadata{}, err
@@ -210,7 +268,7 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 		if merged.Detail.Code != "" {
 			return attachSourceIdentity(merged), nil
 		}
-		if len(failures) > 0 {
+		if layerFailure {
 			break
 		}
 	}
@@ -219,32 +277,79 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 		if errors.Is(cause, ErrAmbiguousJavDB) {
 			return domain.MovieMetadata{}, domain.E(domain.KindConflict, "JavDB 有多个同番号条目，请选择对应的 JavDB 条目后重新刮削", cause)
 		}
-		// A javdb outage must not fail movies that the other enabled sources
-		// simply do not carry; they are "not found", not a network outage.
-		if answered && onlyJavDB(failedSources) {
-			return domain.MovieMetadata{}, domain.E(domain.KindNotFound, "已启用的来源未找到可确认的影片资料", ErrNotFound)
-		}
 		if errors.Is(cause, ErrFC2VerificationRequired) {
 			return domain.MovieMetadata{}, domain.E(domain.KindUpstream, "FC2 官方要求年龄验证，备用来源未能确认该影片", cause)
 		}
 		message := "刮削来源查询失败: " + strings.Join(failedSources, "、") + "，请检查网络和代理设置"
 		return domain.MovieMetadata{}, domain.E(domain.KindUpstream, message, cause)
 	}
+	if len(supplementalFailures) > 0 && !authoritative {
+		message := "刮削来源查询失败: " + strings.Join(supplementalSources, "、") + "，请检查网络和代理设置"
+		return domain.MovieMetadata{}, domain.E(domain.KindUpstream, message, errors.Join(supplementalFailures...))
+	}
 	return domain.MovieMetadata{}, domain.E(domain.KindNotFound, "已启用的来源未找到可确认的影片资料", ErrNotFound)
 }
 
-func onlyJavDB(sources []string) bool {
-	return len(sources) == 1 && sources[0] == "javdb"
+// metadataFieldsComplete reports whether the detail page's non-optional fields
+// are present. Magnet links are owned by the independent magnet endpoint and
+// are never cancelled by this fast path. Release date, duration, rating, maker,
+// series, director and plot are desirable but must not hold a slow source open.
+func metadataFieldsComplete(detail domain.MovieDetail) bool {
+	return detail.Code != "" &&
+		detail.Title != "" &&
+		detail.Cover != "" &&
+		len(detail.Actors) > 0 &&
+		len(detail.Tags) > 0 &&
+		len(detail.PreviewImages) > 0
 }
 
-func (s *Service) resolveLayer(ctx context.Context, source Source, ref domain.MovieRef, codes []string) (domain.MovieMetadata, error) {
+// confirmedActors keeps only actors named in the confirmed avwho cast. Matching
+// uses the same NormalizeActorName key as merge and the actor catalog, so the
+// kept entry can still carry the ID or avatar supplied by another source for
+// the same actress.
+func confirmedActors(actors []domain.Actor, femaleCast []string) []domain.Actor {
+	wanted := make(map[string]bool, len(femaleCast))
+	for _, name := range femaleCast {
+		if key := domain.NormalizeActorName(name); key != "" {
+			wanted[key] = true
+		}
+	}
+	kept := make([]domain.Actor, 0, len(actors))
+	for _, actor := range actors {
+		if wanted[domain.NormalizeActorName(actor.Name)] {
+			kept = append(kept, actor)
+		}
+	}
+	return kept
+}
+
+// prefetchLayer loads this layer's cache rows for every provider in one query,
+// so each enabled source does not round-trip the database on its own. A
+// refresh bypasses the cache; a failed prefetch falls back to the per-source
+// lookup in fetch.
+func (s *Service) prefetchLayer(ctx context.Context, codes []string, refresh bool) map[string]*ent.MetadataCache {
+	if refresh || len(codes) == 0 {
+		return nil
+	}
+	entries, err := s.db.MetadataCache.Query().Where(metadatacache.CodeIn(codes...)).All(ctx)
+	if err != nil {
+		return nil
+	}
+	prefetched := make(map[string]*ent.MetadataCache, len(entries))
+	for _, entry := range entries {
+		prefetched[entry.Provider+":"+entry.Code] = entry
+	}
+	return prefetched
+}
+
+func (s *Service) resolveLayer(ctx context.Context, source Source, ref domain.MovieRef, codes []string, prefetched map[string]*ent.MetadataCache) (domain.MovieMetadata, error) {
 	var matched domain.MovieMetadata
 	for _, code := range codes {
 		if !source.Supports(code) {
 			continue
 		}
 		ref.Code = code
-		result, err := s.fetch(ctx, source, ref)
+		result, err := s.fetch(ctx, source, ref, prefetched)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -279,15 +384,12 @@ func attachSourceIdentity(result domain.MovieMetadata) domain.MovieMetadata {
 // Fallback is used after independent artwork downloads fail. It checks only
 // the confirmed code, never downgrading to another film to obtain an image.
 func (s *Service) Fallback(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	if !s.enabled("javdb") {
-		return domain.MovieMetadata{}, ErrNotFound
-	}
-	source := s.sources["javdb"]
+	source := s.fallbackSource()
 	if source == nil {
 		return domain.MovieMetadata{}, ErrNotFound
 	}
 	ref.Code = codeid.Normalize(ref.Code)
-	result, err := s.fetch(ctx, source, ref)
+	result, err := s.fetch(ctx, source, ref, nil)
 	if errors.Is(err, ErrNotFound) {
 		return domain.MovieMetadata{}, domain.E(domain.KindNotFound, "JavDB 未找到与影片番号匹配的条目", err)
 	}
@@ -297,7 +399,7 @@ func (s *Service) Fallback(ctx context.Context, ref domain.MovieRef) (domain.Mov
 	return attachSourceIdentity(result), nil
 }
 
-func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef) (domain.MovieMetadata, error) {
+func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef, prefetched map[string]*ent.MetadataCache) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
 	ref.Code = code
 	cacheCode := code
@@ -309,6 +411,20 @@ func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef)
 	key := source.ID() + ":" + cacheCode
 	if ref.Refresh {
 		key += ":refresh"
+	} else if entry := prefetched[key]; entry != nil && time.Now().Before(entry.ExpiresAt) {
+		// The layer prefetch already read this row; answer from it instead of
+		// entering the shared request. Close still wins over a cached row, as it
+		// does inside the shared request.
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed {
+			return domain.MovieMetadata{}, context.Canceled
+		}
+		if entry.Result == nil {
+			return domain.MovieMetadata{}, ErrNotFound
+		}
+		return *entry.Result, nil
 	}
 	ch := s.requests.DoChan(key, func() (any, error) {
 		s.mu.Lock()
@@ -320,15 +436,9 @@ func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef)
 		s.mu.Unlock()
 		defer s.wg.Done()
 		// Bound shared requests independently of one caller leaving a detail dialog.
-		// Community aggregators can stall on risk control or a dead proxy; bound them
-		// more tightly so they never hold the merge for long.
-		timeout := 25 * time.Second
-		switch source.ID() {
-		case "javdb":
-			timeout = 8 * time.Second
-		case "avmoo":
-			timeout = 12 * time.Second
-		}
+		// Community aggregators can stall on risk control or a dead proxy; their
+		// policy bounds them more tightly so they never hold the merge for long.
+		timeout := cmp.Or(source.Policy().Timeout, 25*time.Second)
 		queryCtx, cancel := context.WithTimeout(s.ctx, timeout)
 		defer cancel()
 		entry, err := s.db.MetadataCache.Query().Where(metadatacache.ProviderEQ(source.ID()), metadatacache.CodeEQ(cacheCode)).Only(queryCtx)
@@ -363,7 +473,12 @@ func (s *Service) fetch(ctx context.Context, source Source, ref domain.MovieRef)
 		var cached *domain.MovieMetadata
 		if err == nil {
 			if !codeid.IsFormatEquivalent(result.Detail.Code, code) || result.Detail.Title == "" || len(result.Detail.Sources) == 0 {
-				return nil, fmt.Errorf("来源返回了不完整或不匹配的影片身份: %s / %s", code, result.Detail.Code)
+				// A parse or identity mismatch is not a network outage: log it and
+				// report a miss so the next source or code layer can be tried. It is
+				// not cached either way, so a fixed parser takes effect immediately.
+				slog.WarnContext(queryCtx, "metadata source returned an incomplete identity",
+					"source", source.ID(), "code", code, "returned", result.Detail.Code)
+				return nil, ErrNotFound
 			}
 			cached = &result
 		} else {

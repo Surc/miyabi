@@ -9,7 +9,7 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-// Session represents controlled access to one 115 account during an operation.
+// Session represents controlled access to one storage account during an operation.
 type Session interface {
 	Source() domain.LibrarySource
 	// AuthorizationVersion changes on login or mount changes for this account.
@@ -38,6 +38,10 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if expected.AccountID == "" {
 		return nil, ErrSourceChanged
 	}
+	// Read the authorization version before the snapshot: a mount change after
+	// this point bumps the version and invalidates the session, while one before
+	// it is already visible in the record.
+	authVersion := d.AuthorizationVersion(expected.AccountID)
 	record, err := d.accountRecord(ctx, expected.AccountID)
 	if err != nil {
 		return nil, err
@@ -62,8 +66,25 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 		accountID:   expected.AccountID,
 		source:      expected,
 		credVersion: d.accountCredVersion(expected.AccountID),
-		authVersion: d.accountAuthVersion(expected.AccountID),
+		authVersion: authVersion,
 	}, nil
+}
+
+// OpenFileSource opens the session that owns an indexed file after verifying
+// its account is still mounted at the recorded root.
+func (d *Drive) OpenFileSource(ctx context.Context, accountID, rootID string) (Session, domain.LibrarySource, error) {
+	source, ok, err := d.Mount(ctx, accountID)
+	if err != nil {
+		return nil, domain.LibrarySource{}, err
+	}
+	if !ok || source.Directory.ID != rootID {
+		return nil, domain.LibrarySource{}, ErrSourceChanged
+	}
+	sess, err := d.OpenSource(ctx, source)
+	if err != nil {
+		return nil, domain.LibrarySource{}, err
+	}
+	return sess, source, nil
 }
 
 // SourceInfo fetches file info and validates that it resides within the session's library source.

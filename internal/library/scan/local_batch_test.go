@@ -1,13 +1,17 @@
 package scan
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +128,17 @@ func (n localNotifier) NotifyUpdatedTx(ctx context.Context, tx *ent.Tx, path str
 	return n(ctx, tx, path)
 }
 
+// differentJPEG encodes a JPEG distinct from testJPEG so a rewritten sidecar
+// changes both its bytes and its cached artwork URL.
+func differentJPEG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 120, 180)), nil); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestLocalScannerBatchesQueriesAndPreservesRemoteFileIdentity(t *testing.T) {
 	scanner := localScannerFixture(t)
 	ctx, root := t.Context(), t.TempDir()
@@ -152,9 +167,9 @@ func TestLocalScannerBatchesQueriesAndPreservesRemoteFileIdentity(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantMovies, wantFiles, wantImported := 3, 6, count
+		wantMovies, wantFiles, wantImported := 3, 7, count
 		if run == 1 {
-			wantMovies, wantFiles, wantImported = 0, 0, 0
+			wantMovies, wantFiles, wantImported = 0, 1, 0 // the stale-file reconciliation still runs
 		}
 		if movieQueries != wantMovies || fileQueries != wantFiles {
 			t.Fatalf("run %d: movie queries=%d file queries=%d, want %d and %d", run, movieQueries, fileQueries, wantMovies, wantFiles)
@@ -261,6 +276,79 @@ func TestLocalScanRepairsNewSTRMLinksOnce(t *testing.T) {
 	result, err = scanner.Scan(ctx, root)
 	if err != nil || result.MediaFiles != 0 {
 		t.Fatalf("rewritten STRM was reimported: %+v, %v", result, err)
+	}
+}
+
+func TestLocalScannerIndexesSubtitlesWithOneBatchQuery(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	scanner.db.Movie.Create().SetCode("TEST-001").ExecX(ctx)
+	for _, name := range []string{
+		"TEST-001.mp4", "TEST-001.srt", "TEST-001.zh-CN.srt",
+		"TEST-002.mp4", "TEST-002.srt",
+	} {
+		writeLocalFile(t, root, name, []byte("data"))
+	}
+	var subtitleQueries int
+	scanner.db.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+			if _, ok := query.(*ent.SubtitleQuery); ok {
+				subtitleQueries++
+			}
+			return next.Query(ctx, query)
+		})
+	}))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if subtitleQueries != 1 {
+		t.Fatalf("subtitle queries=%d, want one batch prefetch", subtitleQueries)
+	}
+	if got := scanner.db.Subtitle.Query().CountX(ctx); got != 3 {
+		t.Fatalf("subtitles=%d, want 3", got)
+	}
+}
+
+func TestLocalScannerDeduplicatesPendingMoviesInSortedOrder(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	var films []*ent.Movie
+	for _, code := range []string{"ZZZ-001", "YYY-001", "XXX-001", "WWW-001", "VVV-001", "AAA-001"} {
+		films = append(films, scanner.db.Movie.Create().SetCode(code).SaveX(ctx))
+	}
+	// Lexicographic file order inserts the movie IDs in descending order, and
+	// the second AAA-001 file must dedupe to the same pending ID.
+	for _, code := range []string{"AAA-001", "VVV-001", "WWW-001", "XXX-001", "YYY-001", "ZZZ-001"} {
+		writeLocalFile(t, root, code+".mp4", []byte("data"))
+	}
+	writeLocalFile(t, root, "AAA-001.wmv", []byte("data"))
+	result, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]int, len(films))
+	for i, film := range films {
+		want[i] = film.ID
+	}
+	if !slices.Equal(result.PendingMovieIDs, want) {
+		t.Fatalf("pending movie ids=%v, want %v", result.PendingMovieIDs, want)
+	}
+}
+
+func TestLocalScannerSkipsSubtitleCoveredByExportedTrack(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	film := scanner.db.Movie.Create().SetCode("TEST-001").SaveX(ctx)
+	scanner.db.Subtitle.Create().SetMovieID(film.ID).SetName("track.srt").
+		SetFormat("srt").SetLanguage("zh-CN").SetVersionTag("standard").
+		SetSource("online").SetSourceURL("https://example.com/track.srt").ExecX(ctx)
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("data"))
+	writeLocalFile(t, root, "TEST-001.srt", []byte("data"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if got := scanner.db.Subtitle.Query().CountX(ctx); got != 1 {
+		t.Fatalf("subtitles=%d, want the exported track only", got)
 	}
 }
 
@@ -508,4 +596,456 @@ func TestLocalArtworkPreparationAllowsWritesAndBlocksPruningUntilCommit(t *testi
 		t.Fatal("artwork lock leaked after commit")
 	}
 	scraper.UnlockArtwork()
+}
+
+func TestLocalScanRemovesDeletedFilesAndUnreferencedMovies(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx := t.Context()
+	root, other := t.TempDir(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	writeLocalFile(t, root, "TEST-002.mp4", []byte("video"))
+	writeLocalFile(t, other, "KEEP-001.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	// A cloud row that happens to live under the scanned path is not local data.
+	scanner.db.File.Create().SetFileID("remote-1").SetName("REMOTE-1.mp4").SetSize(1).
+		SetAccountID("account").SetRootID("root").SetPath(filepath.Join(root, "REMOTE-1.mp4")).SaveX(ctx)
+
+	if err := os.Remove(filepath.Join(root, "TEST-001.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-003.mp4", []byte("video"))
+	result, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedFiles != 1 || result.RemovedMovies != 1 {
+		t.Fatalf("removals = %d files, %d movies, want 1 and 1", result.RemovedFiles, result.RemovedMovies)
+	}
+	if scanner.db.File.Query().Where(file.NameEQ("TEST-001.mp4")).ExistX(ctx) {
+		t.Fatal("deleted file row survived the rescan")
+	}
+	if scanner.db.Movie.Query().Where(movie.CodeEQ("TEST-001")).ExistX(ctx) {
+		t.Fatal("movie without files survived the rescan")
+	}
+	for _, name := range []string{"TEST-002.mp4", "TEST-003.mp4", "KEEP-001.mp4", "REMOTE-1.mp4"} {
+		if !scanner.db.File.Query().Where(file.NameEQ(name)).ExistX(ctx) {
+			t.Fatalf("file row %s was removed", name)
+		}
+	}
+}
+
+func TestLocalScanCleanupStaysWithinScannedRoot(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx := t.Context()
+	root, other := t.TempDir(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	writeLocalFile(t, root, "TEST-003.mp4", []byte("video"))
+	writeLocalFile(t, other, "TEST-002.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "TEST-001.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if scanner.db.File.Query().Where(file.NameEQ("TEST-001.mp4")).ExistX(ctx) {
+		t.Fatal("deleted file row survived the rescan")
+	}
+	for _, name := range []string{"TEST-002.mp4", "TEST-003.mp4"} {
+		if !scanner.db.File.Query().Where(file.NameEQ(name)).ExistX(ctx) {
+			t.Fatalf("cleanup removed the row for %s", name)
+		}
+	}
+}
+
+func TestLocalScanCleanupKeepsMoviesWithCloudFiles(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	writeLocalFile(t, root, "TEST-002.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	film := scanner.db.Movie.Query().Where(movie.CodeEQ("TEST-001")).OnlyX(ctx)
+	scanner.db.File.Create().SetFileID("cloud-1").SetName("TEST-001.mp4").SetSize(1).
+		SetAccountID("account").SetRootID("root").SetPath("/Movies/TEST-001.mp4").SetMovieID(film.ID).SaveX(ctx)
+	if err := os.Remove(filepath.Join(root, "TEST-001.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if scanner.db.File.Query().Where(file.NameEQ("TEST-001.mp4"), file.AccountIDEQ(domain.LocalAccountID)).ExistX(ctx) {
+		t.Fatal("stale local file row survived the rescan")
+	}
+	if !scanner.db.Movie.Query().Where(movie.IDEQ(film.ID)).ExistX(ctx) {
+		t.Fatal("movie still backed by a cloud file was deleted")
+	}
+}
+
+func TestLocalScanRemovesDeletedLinkedSTRM(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "LINK-001.strm", []byte("http://localhost/api/strm/play/remote-1"))
+	writeLocalFile(t, root, "TEST-002.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	row := scanner.db.File.Query().Where(file.FileIDEQ("remote-1")).OnlyX(ctx)
+	if row.AccountID != domain.LocalAccountID {
+		t.Fatalf("linked .strm row account = %s", row.AccountID)
+	}
+	if err := os.Remove(filepath.Join(root, "LINK-001.strm")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if scanner.db.File.Query().Where(file.FileIDEQ("remote-1")).ExistX(ctx) {
+		t.Fatal("deleted .strm row survived the rescan")
+	}
+}
+
+func TestLocalScanEmptyDirectoryWithoutIndexSucceeds(t *testing.T) {
+	scanner := localScannerFixture(t)
+	result, err := scanner.Scan(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedFiles != 0 || result.RemovedMovies != 0 {
+		t.Fatalf("removals = %d files, %d movies, want none", result.RemovedFiles, result.RemovedMovies)
+	}
+}
+
+func TestLocalScanKeepsIndexWhenDirectoryIsEmpty(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "TEST-001.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(ctx, root); err == nil {
+		t.Fatal("an empty local directory must not delete the indexed library")
+	}
+	if !scanner.db.File.Query().Where(file.NameEQ("TEST-001.mp4")).ExistX(ctx) {
+		t.Fatal("indexed file row was removed by an empty scan")
+	}
+}
+
+// BE-L-14: an unchanged local library must not be re-read, re-encoded or
+// rewritten on every rescan, while a changed NFO still applies.
+func TestLocalRescanSkipsUnchangedSidecars(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	notified := 0
+	scanner.SetMediaNotifier(localNotifier(func(context.Context, *ent.Tx, string) error {
+		notified++
+		return nil
+	}))
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	nfoBody, err := nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "first import"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	writeLocalFile(t, root, "poster.jpg", testJPEG(t))
+	writeLocalFile(t, root, "fanart.jpg", testJPEG(t))
+	first, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.NFORead != 1 || notified != 1 {
+		t.Fatalf("first import: nfo=%d notified=%d", first.NFORead, notified)
+	}
+	film := scanner.db.Movie.Query().Where(movie.CodeEQ("TEST-001")).OnlyX(ctx)
+	if scanner.db.LocalScanEntry.Query().OnlyX(ctx).Fingerprint == "" {
+		t.Fatal("import did not record the scan fingerprint")
+	}
+	// A later scrape must survive a rescan of unchanged sidecars.
+	scanner.db.Movie.UpdateOneID(film.ID).SetTitle("rescraped").SaveX(ctx)
+
+	second, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.NFORead != 0 || notified != 1 {
+		t.Fatalf("unchanged rescan: nfo=%d notified=%d", second.NFORead, notified)
+	}
+	if got := scanner.db.Movie.GetX(ctx, film.ID); got.Title != "rescraped" {
+		t.Fatalf("unchanged rescan rewrote metadata: %q", got.Title)
+	}
+
+	// A changed NFO invalidates the fingerprint and is applied again.
+	nfoBody, err = nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "second import"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	third, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.NFORead != 1 || notified != 2 {
+		t.Fatalf("changed rescan: nfo=%d notified=%d", third.NFORead, notified)
+	}
+	if got := scanner.db.Movie.GetX(ctx, film.ID); got.Title != "second import" {
+		t.Fatalf("changed NFO was not applied: %q", got.Title)
+	}
+}
+
+// BE-L-14: a broken NFO must never be fingerprinted, so every rescan retries it.
+func TestLocalRescanRetriesBrokenNFO(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	writeLocalFile(t, root, "TEST-001.nfo", []byte("<movie><title>truncated"))
+	for run := range 2 {
+		result, err := scanner.Scan(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.NFORead != 0 {
+			t.Fatalf("run %d: broken NFO counted as read: %+v", run, result)
+		}
+		if scanner.db.LocalScanEntry.Query().ExistX(ctx) {
+			t.Fatalf("run %d: broken NFO was fingerprinted", run)
+		}
+	}
+}
+
+// BE-L-14: replacing a poster is a sidecar change, so the import applies the
+// unchanged NFO again and caches new artwork.
+func TestLocalRescanReimportsChangedPoster(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	notified := 0
+	scanner.SetMediaNotifier(localNotifier(func(context.Context, *ent.Tx, string) error {
+		notified++
+		return nil
+	}))
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	nfoBody, err := nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "from nfo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	writeLocalFile(t, root, "poster.jpg", testJPEG(t))
+	writeLocalFile(t, root, "fanart.jpg", testJPEG(t))
+	first, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	film := scanner.db.Movie.Query().Where(movie.CodeEQ("TEST-001")).OnlyX(ctx)
+	entry := scanner.db.LocalScanEntry.Query().OnlyX(ctx)
+	if first.NFORead != 1 || notified != 1 || entry.Fingerprint == "" || film.Poster == nil {
+		t.Fatalf("first import: nfo=%d notified=%d entry=%+v film=%+v", first.NFORead, notified, entry, film)
+	}
+	poster, signature := *film.Poster, entry.Fingerprint
+	// Only the poster changes; the stale title must be restored by the reimport.
+	scanner.db.Movie.UpdateOneID(film.ID).SetTitle("stale").SaveX(ctx)
+	writeLocalFile(t, root, "poster.jpg", differentJPEG(t))
+	second, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.NFORead != 1 || notified != 2 {
+		t.Fatalf("changed poster: nfo=%d notified=%d", second.NFORead, notified)
+	}
+	film = scanner.db.Movie.GetX(ctx, film.ID)
+	entry = scanner.db.LocalScanEntry.Query().OnlyX(ctx)
+	if film.Title != "from nfo" || film.Poster == nil || *film.Poster == poster {
+		t.Fatalf("changed poster was not reimported: title=%q poster=%v", film.Title, film.Poster)
+	}
+	if entry.Fingerprint == signature {
+		t.Fatal("changed poster did not update the scan fingerprint")
+	}
+}
+
+// BE-L-14: file facts are checked separately from sidecars, so a rewritten
+// video is imported again even when its NFO and artwork are unchanged.
+func TestLocalRescanReimportsWhenMediaFileChanges(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	notified := 0
+	scanner.SetMediaNotifier(localNotifier(func(context.Context, *ent.Tx, string) error {
+		notified++
+		return nil
+	}))
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	nfoBody, err := nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "from nfo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	entry := scanner.db.LocalScanEntry.Query().OnlyX(ctx)
+	if entry.Fingerprint == "" || notified != 1 {
+		t.Fatalf("first import: entry=%+v notified=%d", entry, notified)
+	}
+	body := []byte("a longer video body")
+	writeLocalFile(t, root, "TEST-001.mp4", body)
+	result, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NFORead != 1 || notified != 2 {
+		t.Fatalf("changed media file: nfo=%d notified=%d", result.NFORead, notified)
+	}
+	if got := scanner.db.File.Query().OnlyX(ctx); got.Size != int64(len(body)) {
+		t.Fatalf("media file size was not refreshed: %d, want %d", got.Size, len(body))
+	}
+}
+
+func TestLocalRescanRestoresMissingCachedArtwork(t *testing.T) {
+	store, err := database.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	cacheDir := t.TempDir()
+	images, err := mediaimage.NewCache(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := NewLocalScanner(store.Client, images)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	nfoBody, err := nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "from nfo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	writeLocalFile(t, root, "poster.jpg", testJPEG(t))
+	writeLocalFile(t, root, "fanart.jpg", testJPEG(t))
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	film := store.Client.Movie.Query().Where(movie.CodeEQ("TEST-001")).OnlyX(ctx)
+	if exists, err := images.Exists(scrape.MovieArtwork(film)); err != nil || !exists {
+		t.Fatalf("first import did not cache artwork: %v", err)
+	}
+	// Removing one cache entry must force the import to restore it, not leave
+	// the movie pointing at a missing file.
+	cached := filepath.Join(cacheDir, "images", strings.TrimPrefix(*film.Poster, mediaimage.URLPrefix)+".jpg")
+	if err := os.Remove(cached); err != nil {
+		t.Fatal(err)
+	}
+	second, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.NFORead != 1 {
+		t.Fatalf("missing artwork did not trigger preparation: nfo=%d", second.NFORead)
+	}
+	film = store.Client.Movie.GetX(ctx, film.ID)
+	if exists, err := images.Exists(scrape.MovieArtwork(film)); err != nil || !exists {
+		t.Fatalf("missing artwork was not restored: %v", err)
+	}
+	third, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.NFORead != 0 {
+		t.Fatalf("restored artwork was prepared again: nfo=%d", third.NFORead)
+	}
+}
+
+func TestLocalScanKeepsRowsForUnidentifiedFilesStillOnDisk(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	movieDir := filepath.Join(root, "无码影片")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, movieDir, "movie.mp4", []byte("video"))
+	nfoBytes, err := nfo.Encode(nfo.Movie{Code: "ABP-777", Title: "NFO only title"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, movieDir, "movie.nfo", nfoBytes)
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	film := scanner.db.Movie.Query().Where(movie.CodeEQ("ABP-777")).OnlyX(ctx)
+	if err := os.Remove(filepath.Join(movieDir, "movie.nfo")); err != nil {
+		t.Fatal(err)
+	}
+	// Without its NFO the file can no longer be identified, but it still exists.
+	if _, err := scanner.Scan(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	record := scanner.db.File.Query().Where(file.NameEQ("movie.mp4")).OnlyX(ctx)
+	if record.MovieID == nil || *record.MovieID != film.ID {
+		t.Fatalf("file still on disk lost its movie association: %+v", record)
+	}
+}
+
+// BE-L-14: a valid NFO whose metadata cannot be saved must not be
+// fingerprinted, so every rescan retries the failed write.
+func TestLocalRescanRetriesFailedMetadataWrite(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	nfoBody, err := nfo.Encode(nfo.Movie{Code: "TEST-001", Title: "bad date", Premiered: "not-a-date"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, root, "TEST-001.nfo", nfoBody)
+	for run := range 2 {
+		result, err := scanner.Scan(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.NFORead != 1 {
+			t.Fatalf("run %d: failed metadata write was not retried: %+v", run, result)
+		}
+		if scanner.db.LocalScanEntry.Query().ExistX(ctx) {
+			t.Fatalf("run %d: failed metadata write was fingerprinted", run)
+		}
+	}
+}
+
+// BE-L-14: a sidecarless video is fingerprinted as well, so a rescan does not
+// notify Emby again for an unchanged directory.
+func TestLocalRescanSkipsSidecarlessVideos(t *testing.T) {
+	scanner := localScannerFixture(t)
+	ctx, root := t.Context(), t.TempDir()
+	notified := 0
+	scanner.SetMediaNotifier(localNotifier(func(context.Context, *ent.Tx, string) error {
+		notified++
+		return nil
+	}))
+	writeLocalFile(t, root, "TEST-001.mp4", []byte("video"))
+	first, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.NFORead != 0 || notified != 1 {
+		t.Fatalf("first import: nfo=%d notified=%d", first.NFORead, notified)
+	}
+	if scanner.db.LocalScanEntry.Query().OnlyX(ctx).Fingerprint == "" {
+		t.Fatal("sidecarless import did not record a fingerprint")
+	}
+	second, err := scanner.Scan(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.NFORead != 0 || second.MoviesAdded != 0 || notified != 1 {
+		t.Fatalf("sidecarless rescan: nfo=%d added=%d notified=%d", second.NFORead, second.MoviesAdded, notified)
+	}
 }

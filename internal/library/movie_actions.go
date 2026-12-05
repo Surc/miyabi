@@ -36,7 +36,10 @@ const rescrapeFailedBatchSize = 500
 // maps to an enabled source. Queued movies are reported separately and moved to
 // pending; movies whose files no longer belong to a current source are skipped.
 func (s *Service) RescrapeFailed(ctx context.Context) (created, reused, skipped int, err error) {
-	scope := s.scope(ctx)
+	scope, err := s.scope(ctx)
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	mounts, err := s.rescrapeMounts(ctx)
 	if err != nil {
 		return 0, 0, 0, err
@@ -45,9 +48,9 @@ func (s *Service) RescrapeFailed(ctx context.Context) (created, reused, skipped 
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	parentID := 0
+	parents := make(map[string]int)
 	for after := 0; ; {
-		next, pageCreated, pageReused, pageSkipped, err := s.rescrapeFailedPage(ctx, after, scope, mounts, roots, &parentID)
+		next, pageCreated, pageReused, pageSkipped, err := s.rescrapeFailedPage(ctx, after, scope, mounts, roots, parents)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -69,7 +72,10 @@ func (s *Service) RescrapeFailed(ctx context.Context) (created, reused, skipped 
 // FailedRescrapeCount reports how many failed movies RescrapeFailed would
 // process now, using the same source resolution as the action itself.
 func (s *Service) FailedRescrapeCount(ctx context.Context) (int, error) {
-	scope := s.scope(ctx)
+	scope, err := s.scope(ctx)
+	if err != nil {
+		return 0, err
+	}
 	mounts, err := s.rescrapeMounts(ctx)
 	if err != nil {
 		return 0, err
@@ -95,12 +101,12 @@ func (s *Service) FailedRescrapeCount(ctx context.Context) (int, error) {
 
 // rescrapeFailedPage enqueues one bounded page under the queue lock, then
 // releases it before the next page so workers and writers can make progress.
-func (s *Service) rescrapeFailedPage(ctx context.Context, after int, scope predicate.File, mounts map[string]domain.LibrarySource, roots []rescrapeRoot, parentID *int) (next, created, reused, skipped int, err error) {
+func (s *Service) rescrapeFailedPage(ctx context.Context, after int, scope predicate.File, mounts map[string]domain.LibrarySource, roots []rescrapeRoot, parents map[string]int) (next, created, reused, skipped int, err error) {
 	if err := s.tasks.Queue().Lock(ctx); err != nil {
 		return 0, 0, 0, 0, err
 	}
 	defer s.tasks.Queue().Unlock()
-	pageParent := 0
+	pageParents := make(map[string]int)
 	err = ent.WithTx(ctx, s.database, func(tx *ent.Tx) error {
 		records, err := queryFailedMovies(ctx, tx.Movie.Query(), after, scope)
 		if err != nil {
@@ -120,17 +126,24 @@ func (s *Service) rescrapeFailedPage(ctx context.Context, after int, scope predi
 			return err
 		}
 		if len(plan.Create) > 0 {
-			if *parentID == 0 {
-				parent, err := createRescrapeWorkflow(ctx, tx, jobs[0].Source)
-				if err != nil {
-					return err
-				}
-				pageParent = parent.ID
-			} else {
-				pageParent = *parentID
-			}
+			// One workflow per source: a job's parent must describe the account or
+			// directory the job actually rescrapes.
 			for i := range plan.Create {
-				plan.Create[i].ScanTaskID = pageParent
+				job := &plan.Create[i]
+				key := rescrapeWorkflowKey(job.Source)
+				parentID, ok := parents[key]
+				if !ok {
+					parentID, ok = pageParents[key]
+				}
+				if !ok {
+					parent, err := createRescrapeWorkflow(ctx, tx, job.Source)
+					if err != nil {
+						return err
+					}
+					parentID = parent.ID
+					pageParents[key] = parentID
+				}
+				job.ScanTaskID = parentID
 			}
 		}
 		if err := scan.CreateScrapeTasks(ctx, tx, plan.Create); err != nil {
@@ -154,10 +167,17 @@ func (s *Service) rescrapeFailedPage(ctx context.Context, after int, scope predi
 		reused = len(plan.Reused)
 		return nil
 	})
-	if err == nil && pageParent != 0 {
-		*parentID = pageParent
+	if err == nil {
+		for key, id := range pageParents {
+			parents[key] = id
+		}
 	}
 	return next, created, reused, skipped, err
+}
+
+// rescrapeWorkflowKey identifies the source a bulk rescrape workflow belongs to.
+func rescrapeWorkflowKey(source domain.LibrarySource) string {
+	return source.AccountID + "\x00" + source.Directory.ID
 }
 
 // queryFailedMovies loads one page of failed movies with the files needed to
@@ -216,22 +236,20 @@ func (s *Service) rescrapeMounts(ctx context.Context) (map[string]domain.Library
 	accounts, err := s.database.File.Query().
 		Where(file.AccountIDNEQ(domain.LocalAccountID),
 			file.HasMovieWith(movie.ScrapeStatusEQ(movie.ScrapeStatusFailed))).
+		Unique(true).
 		Select(file.FieldAccountID).
-		All(ctx)
+		Strings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list failed movie accounts: %w", err)
 	}
 	mounts := make(map[string]domain.LibrarySource)
-	for _, entry := range accounts {
-		if _, ok := mounts[entry.AccountID]; ok {
-			continue
-		}
-		source, ok, err := s.drive.Mount(ctx, entry.AccountID)
+	for _, accountID := range accounts {
+		source, ok, err := s.drive.Mount(ctx, accountID)
 		if err != nil {
-			return nil, fmt.Errorf("resolve mount for account %s: %w", entry.AccountID, err)
+			return nil, fmt.Errorf("resolve mount for account %s: %w", accountID, err)
 		}
 		if ok {
-			mounts[entry.AccountID] = source
+			mounts[accountID] = source
 		}
 	}
 	return mounts, nil

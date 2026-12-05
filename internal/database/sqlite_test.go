@@ -11,7 +11,7 @@ import (
 	"github.com/ppxb/miyabi/internal/nfo"
 )
 
-func TestOpenDropsLegacyActorNameColumns(t *testing.T) {
+func TestOpenDropsLegacyNameZhtColumns(t *testing.T) {
 	directory := t.TempDir()
 	store, err := Open(t.Context(), directory)
 	if err != nil {
@@ -20,6 +20,8 @@ func TestOpenDropsLegacyActorNameColumns(t *testing.T) {
 	profile := store.Client.ActorProfile.Create().SetMatchKey("legacy").SetName("Legacy Actor").SaveX(t.Context())
 	actor := store.Client.Actor.Create().SetProvider("fanza").SetSourceID("legacy-1").SetName("Legacy Actor").
 		SetProfileID(profile.ID).SaveX(t.Context())
+	legacyTag := store.Client.Tag.Create().SetProvider("javdb").SetSourceID("legacy-tag").
+		SetName("Legacy Tag").SetNameZht("傳統標籤").SaveX(t.Context())
 	for _, table := range []string{"actors", "actor_profiles"} {
 		if _, err := store.db.ExecContext(t.Context(), "ALTER TABLE "+table+" ADD COLUMN name_zht TEXT"); err != nil {
 			_ = store.Close()
@@ -34,13 +36,11 @@ func TestOpenDropsLegacyActorNameColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasColumn(t, store, "actors", "name_zht") || hasColumn(t, store, "actor_profiles", "name_zht") {
-		_ = store.Close()
-		t.Fatal("legacy actor name_zht columns were not dropped")
-	}
-	if !hasColumn(t, store, "tags", "name_zht") {
-		_ = store.Close()
-		t.Fatal("tags.name_zht must survive")
+	for _, table := range []string{"actors", "actor_profiles"} {
+		if hasColumn(t, store, table, "name_zht") {
+			_ = store.Close()
+			t.Fatalf("legacy %s.name_zht column was not dropped", table)
+		}
 	}
 	if got := store.Client.ActorProfile.GetX(t.Context(), profile.ID); got.Name != "Legacy Actor" {
 		_ = store.Close()
@@ -49,6 +49,10 @@ func TestOpenDropsLegacyActorNameColumns(t *testing.T) {
 	if got := store.Client.Actor.GetX(t.Context(), actor.ID); got.Name != "Legacy Actor" {
 		_ = store.Close()
 		t.Fatalf("actor data changed: %q", got.Name)
+	}
+	if got := store.Client.Tag.GetX(t.Context(), legacyTag.ID); domain.ValueOrZero(got.NameZht) != "傳統標籤" {
+		_ = store.Close()
+		t.Fatalf("tag translation changed: %v", got.NameZht)
 	}
 	// The table rewrite must keep the profile edge's foreign key.
 	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("legacy-2").SetName("Another Actor").
@@ -87,6 +91,75 @@ func hasColumn(t *testing.T, store *Store, table, column string) bool {
 		t.Fatal(err)
 	}
 	return count > 0
+}
+
+func TestSQLiteUsesWALSynchronousNormal(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var journalMode string
+	var synchronous int
+	if err := store.db.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(t.Context(), "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if journalMode != "wal" || synchronous != 1 {
+		t.Fatalf("journal_mode = %s, synchronous = %d; want wal and 1 (NORMAL)", journalMode, synchronous)
+	}
+}
+
+func TestWatchHistoryCascadesWithMovieDeletion(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var foreignKeys int
+	if err := store.db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM pragma_foreign_key_list('watch_histories') WHERE "table" = 'movies'`).
+		Scan(&foreignKeys); err != nil {
+		t.Fatal(err)
+	}
+	if foreignKeys == 0 {
+		t.Fatal("watch_histories.movie_id foreign key is missing")
+	}
+	movie := store.Client.Movie.Create().SetCode("BE30-001").SaveX(t.Context())
+	store.Client.WatchHistory.Create().
+		SetMovieID(movie.ID).SetFileID("video").SetPosition(12.5).SetDuration(100).
+		SaveX(t.Context())
+	if err := store.Client.Movie.DeleteOne(movie).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.WatchHistory.Query().CountX(t.Context()); count != 0 {
+		t.Fatalf("watch history rows survived the movie delete: %d", count)
+	}
+}
+
+func TestActorAliasesEnforceUniqueAndCascade(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	profile := store.Client.ActorProfile.Create().SetMatchKey("be31").SetName("BE31 Actor").SaveX(t.Context())
+	normalized := domain.NormalizeActorName("Yua Mikami")
+	store.Client.ActorAlias.Create().SetActorID(profile.ID).SetAlias("Yua Mikami").SetNormalized(normalized).SaveX(t.Context())
+	if _, err := store.Client.ActorAlias.Create().
+		SetActorID(profile.ID).SetAlias("yua mikami").SetNormalized(normalized).Save(t.Context()); err == nil {
+		t.Fatal("duplicate (actor, normalized) alias was accepted")
+	}
+	other := store.Client.ActorProfile.Create().SetMatchKey("be31-2").SetName("Other Actor").SaveX(t.Context())
+	store.Client.ActorAlias.Create().SetActorID(other.ID).SetAlias("Yua Mikami").SetNormalized(normalized).SaveX(t.Context())
+	if err := store.Client.ActorProfile.DeleteOne(profile).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.ActorAlias.Query().CountX(t.Context()); count != 1 {
+		t.Fatalf("aliases after profile delete = %d, want 1 (other profile's)", count)
+	}
 }
 
 func TestLibraryIndexesAndRecordsSurviveReopen(t *testing.T) {

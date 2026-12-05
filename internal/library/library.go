@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
-	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
@@ -97,7 +97,7 @@ type Page struct {
 type BrowseFilter struct {
 	Query        string
 	Sort         string // "recent" (default), "rating", "release"
-	Source       string // "" (all), "115", "guangya", "local"
+	Source       string // "" (all), "115", "guangya", "pikpak", "local"
 	ScrapeStatus string // "" (all), "done", "pending", "failed"
 	HighRated    bool
 	ActorNames   []string
@@ -143,7 +143,9 @@ type Options struct {
 	Sources func(context.Context) ([]domain.LibrarySource, error)
 	// LocalSources supplies the enabled local source directories.
 	LocalSources func(context.Context) ([]domain.LocalScanTarget, error)
-	// Pacing defaults to scan.DefaultPacing; tests can provide a no-op.
+	// Pacing optionally delays scan pages after a configured number of
+	// directory requests; production uses it to keep 115 risk control cool.
+	// Tests may provide a no-op.
 	Pacing func(context.Context) error
 }
 
@@ -174,6 +176,8 @@ func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *med
 	return svc
 }
 
+// StartScan queues a cloud catalog scan: the root listing creates movie
+// folders, while their file contents are resolved later.
 func (s *Service) StartScan(ctx context.Context) (domain.TaskInfo, error) {
 	info, queued, err := s.enqueueAllScans(ctx, false)
 	if err != nil {
@@ -197,12 +201,13 @@ func (s *Service) StartRebuild(ctx context.Context) (domain.TaskInfo, error) {
 	return info, nil
 }
 
-// enqueueAllScans queues a full scan (or rebuild) for every enabled source:
-// configured local directories and enabled 115 sources. It reports the first
-// queued task and whether anything was
-// configured, so callers can fall back to the single primary mount only when no
-// sources exist. This keeps multi-account and local-only setups from needlessly
-// requiring one specific 115 account to be logged in.
+// enqueueAllScans queues a scan (or rebuild) for every enabled source:
+// configured local directories and enabled cloud sources. Cloud sources use the
+// root-folder catalog mode; local sources keep their local scanner. It reports
+// the first queued task and whether anything is configured, so callers can
+// fall back to the single primary mount only when no sources exist. This keeps
+// multi-account and local-only setups from needlessly requiring one specific
+// 115 account to be logged in.
 func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.TaskInfo, bool, error) {
 	var first domain.TaskInfo
 	queued := false
@@ -249,9 +254,9 @@ func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.Tas
 		var info domain.TaskInfo
 		var err error
 		if rebuild {
-			info, err = s.enqueueScan(ctx, src, true, task.StatusQueued, task.StatusRunning)
+			info, err = s.EnqueueCatalogScan(ctx, src, true, task.StatusQueued, task.StatusRunning)
 		} else {
-			info, err = s.EnqueueScan(ctx, src)
+			info, err = s.EnqueueCatalogScan(ctx, src, false, task.StatusQueued, task.StatusRunning)
 		}
 		if err := record(info, err); err != nil {
 			return first, queued, err
@@ -266,9 +271,13 @@ func (s *Service) MatchingMovies(ctx context.Context, codes []string) ([]domain.
 	if len(codes) == 0 {
 		return nil, nil
 	}
+	scope, err := s.scope(ctx)
+	if err != nil {
+		return nil, err
+	}
 	records, err := s.database.Movie.Query().Where(
 		movie.CodeIn(codes...),
-		movie.HasFilesWith(s.scope(ctx)),
+		movie.HasFilesWith(scope),
 	).Select(movie.FieldID, movie.FieldCode).All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("query matching movies: %w", err)
@@ -290,11 +299,9 @@ func (s *Service) SetMediaNotifier(notifier export.MediaNotifier) {
 	s.localScanner.SetMediaNotifier(notifier)
 }
 
+// Scan performs one library scan. The single-worker KindScan pool serializes
+// scans, so callers must not invoke this concurrently.
 func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
-	if err := s.scanLock.Lock(ctx); err != nil {
-		return err
-	}
-	defer s.scanLock.Unlock()
 	payload, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
 	if err != nil {
 		return err
@@ -366,7 +373,7 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 		list, err := s.sources(ctx)
 		errs = append(errs, err)
 		for _, source := range list {
-			if _, err := s.EnqueueSyncMode(ctx, source, false); err != nil {
+			if _, err := s.EnqueueCatalogSync(ctx, source, task.StatusQueued, task.StatusRunning); err != nil {
 				errs = append(errs, fmt.Errorf("queue cloud source %s: %w", source.AccountID, err))
 				continue
 			}
@@ -378,39 +385,53 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 
 // PendingCount reports movies across the aggregated sources still awaiting metadata.
 func (s *Service) PendingCount(ctx context.Context) (int, error) {
+	scope, err := s.scope(ctx)
+	if err != nil {
+		return 0, err
+	}
 	return s.database.Movie.Query().
-		Where(movie.HasFilesWith(s.scope(ctx)), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
+		Where(movie.HasFilesWith(scope), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
 		Count(ctx)
 }
 
 // scope aggregates files across the primary mount, configured cloud sources and
-// the local library, so every enabled source shows up in the media library.
-func (s *Service) scope(ctx context.Context) predicate.File {
-	return fileScope(s.cloudSources(ctx))
+// the local library, so every enabled source shows up in the media library. A
+// source lookup failure is returned instead of narrowing the scope, which would
+// make cloud movies silently disappear from listings.
+func (s *Service) scope(ctx context.Context) (predicate.File, error) {
+	sources, err := s.cloudSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return fileScope(sources), nil
 }
 
 // cloudSources aggregates every mounted 115 account plus configured sources so
 // the library lists movies across all accounts, not just one primary mount.
-func (s *Service) cloudSources(ctx context.Context) []domain.LibrarySource {
-	return s.mergeSources(ctx, s.mountList(ctx))
+func (s *Service) cloudSources(ctx context.Context) ([]domain.LibrarySource, error) {
+	mounts, err := s.mountList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.mergeSources(ctx, mounts)
 }
 
-// mountList loads every mounted 115 account's library source once, tolerating
-// errors like the aggregate helpers do.
-func (s *Service) mountList(ctx context.Context) []domain.LibrarySource {
+// mountList loads every mounted 115 account's library source once. The drive
+// caches the list until a mount or account row changes.
+func (s *Service) mountList(ctx context.Context) ([]domain.LibrarySource, error) {
 	if s.drive == nil {
-		return nil
+		return nil, nil
 	}
 	mounts, err := s.drive.Mounts(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("load mounted sources: %w", err)
 	}
-	return mounts
+	return mounts, nil
 }
 
 // mergeSources combines already-loaded mounted sources with configured sources,
 // de-duplicated by account and directory.
-func (s *Service) mergeSources(ctx context.Context, mounts []domain.LibrarySource) []domain.LibrarySource {
+func (s *Service) mergeSources(ctx context.Context, mounts []domain.LibrarySource) ([]domain.LibrarySource, error) {
 	seen := make(map[string]bool)
 	result := make([]domain.LibrarySource, 0, len(mounts))
 	add := func(src domain.LibrarySource) {
@@ -428,13 +449,15 @@ func (s *Service) mergeSources(ctx context.Context, mounts []domain.LibrarySourc
 		add(mount)
 	}
 	if s.sources != nil {
-		if list, err := s.sources(ctx); err == nil {
-			for _, source := range list {
-				add(source)
-			}
+		list, err := s.sources(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("load configured sources: %w", err)
+		}
+		for _, source := range list {
+			add(source)
 		}
 	}
-	return result
+	return result, nil
 }
 
 // firstSource returns the first mounted source for display, or nil.
@@ -445,10 +468,16 @@ func firstSource(mounts []domain.LibrarySource) *domain.LibrarySource {
 	return &mounts[0]
 }
 
-// Source returns one mounted library source (the first by account id). It
-// satisfies catalogue.LocalState; request paths load mounts once via mountList.
+// Source returns one mounted library source (the first by account id) for
+// display; request paths load mounts once via mountList. The signature has no
+// error return, so a failed lookup degrades to nil here.
 func (s *Service) Source(ctx context.Context) *domain.LibrarySource {
-	return firstSource(s.mountList(ctx))
+	mounts, err := s.mountList(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "load mounted sources", "error", err)
+		return nil
+	}
+	return firstSource(mounts)
 }
 
 func fileScope(sources []domain.LibrarySource) predicate.File {
@@ -529,50 +558,10 @@ func (s *Service) cachedListingCount(key string, count func() (int, error)) (int
 	return total, nil
 }
 
+// Movies lists library movies in the default browse order (newest addition
+// first), with the page clamped to the available range like BrowseMovies.
 func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
-	mounts := s.mountList(ctx)
-	sources := s.mergeSources(ctx, mounts)
-	result := Page{Movies: []Movie{}, Page: page, Source: firstSource(mounts)}
-	scope := fileScope(sources)
-	var err error
-	result.Total, err = s.cachedListingCount("movies\x1d"+listingScopeKey(sources), func() (int, error) {
-		return s.database.File.Query().Where(scope).Aggregate(func(selector *sql.Selector) string {
-			return sql.As("COUNT(DISTINCT "+selector.C(file.FieldMovieID)+")", "total")
-		}).Int(ctx)
-	})
-	if err != nil {
-		return result, fmt.Errorf("count library index: %w", err)
-	}
-	if result.Total == 0 {
-		return result, nil
-	}
-	order := []movie.OrderOption{ent.Desc(movie.FieldCreatedAt), ent.Desc(movie.FieldID)}
-	records, err := s.database.Movie.Query().Where(movie.HasFilesWith(scope)).
-		Select(movie.FieldID, movie.FieldCode, movie.FieldTitle, movie.FieldJavdbID, movie.FieldCover, movie.FieldPoster,
-			movie.FieldFanarts, movie.FieldReleaseDate, movie.FieldDuration, movie.FieldRating,
-			movie.FieldRating10,
-			movie.FieldDirectorID, movie.FieldDirectorName, movie.FieldMakerID, movie.FieldMakerName,
-			movie.FieldSeriesID, movie.FieldSeriesName,
-			movie.FieldScrapeStatus).
-		Order(order...).
-		Offset((page - 1) * limit).Limit(limit).
-		WithActors(func(query *ent.ActorQuery) {
-			query.Select(actor.FieldID, actor.FieldProvider, actor.FieldSourceID, actor.FieldName).Order(ent.Asc(actor.FieldName), ent.Asc(actor.FieldID))
-		}).All(ctx)
-	if err != nil {
-		return result, fmt.Errorf("list library movies: %w", err)
-	}
-	for _, record := range records {
-		result.Movies = append(result.Movies, movieItem(record))
-	}
-	if err := s.markFileFlags(ctx, result.Movies, sources); err != nil {
-		return result, err
-	}
-	if err := s.markWatchState(ctx, result.Movies); err != nil {
-		return result, err
-	}
-	result.HasMore = (page-1)*limit+len(result.Movies) < result.Total
-	return result, nil
+	return s.BrowseMovies(ctx, BrowseFilter{Page: page, Limit: limit})
 }
 
 func movieItem(record *ent.Movie) Movie {
@@ -610,7 +599,10 @@ func (s *Service) TopRated(ctx context.Context, limit int) ([]Movie, error) {
 	if limit > 50 {
 		limit = 50
 	}
-	sources := s.cloudSources(ctx)
+	sources, err := s.cloudSources(ctx)
+	if err != nil {
+		return nil, err
+	}
 	scope := fileScope(sources)
 	records, err := s.database.Movie.Query().
 		Where(movie.HasFilesWith(scope), movie.RatingNotNil(), movie.RatingGT(0)).
@@ -761,7 +753,7 @@ func normalizeSort(value string) string {
 
 func normalizeSource(value string) string {
 	switch value {
-	case "115", "guangya", "local":
+	case "115", "guangya", "pikpak", "local":
 		return value
 	default:
 		return ""
@@ -769,8 +761,10 @@ func normalizeSource(value string) string {
 }
 
 // BrowseMovies lists library movies filtered by keyword, source, rating, tags,
-// actors and makers. Filters, sorting and pagination are computed over the
-// matching rows; only the current page's actors/tags are preloaded.
+// actors and makers. The keyword matches a movie's code or title only; actor
+// names are matched through the explicit actor filter. Filters, sorting and
+// pagination are computed over the matching rows; only the current page's
+// actors/tags are preloaded.
 func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, error) {
 	if filter.Page < 1 {
 		filter.Page = 1
@@ -783,8 +777,14 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	}
 	filter.Sort = normalizeSort(filter.Sort)
 	filter.Source = normalizeSource(filter.Source)
-	mounts := s.mountList(ctx)
-	sources := s.mergeSources(ctx, mounts)
+	mounts, err := s.mountList(ctx)
+	if err != nil {
+		return Page{}, err
+	}
+	sources, err := s.mergeSources(ctx, mounts)
+	if err != nil {
+		return Page{}, err
+	}
 	result := Page{Movies: []Movie{}, Page: filter.Page, Source: firstSource(mounts)}
 	scope := fileScope(sources)
 
@@ -793,13 +793,12 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 		preds = append(preds, movie.Or(
 			movie.CodeContainsFold(q),
 			movie.TitleContainsFold(q),
-			movie.HasActorsWith(actor.NameContainsFold(q)),
 		))
 	}
 	switch filter.Source {
 	case "local":
 		preds = append(preds, movie.HasFilesWith(file.AccountIDEQ(domain.LocalAccountID)))
-	case "115", "guangya":
+	case "115", "guangya", "pikpak":
 		scoped := cloudFileScopeProvider(sources, filter.Source)
 		if scoped == nil {
 			return result, nil
@@ -899,8 +898,11 @@ func (s *Service) FilterOptions(ctx context.Context) (FilterOptions, error) {
 		Makers: []FilterOption{},
 		Series: []FilterOption{},
 	}
-	scope := fileScope(s.cloudSources(ctx))
-	movieInScope := movie.HasFilesWith(scope)
+	sources, err := s.cloudSources(ctx)
+	if err != nil {
+		return result, err
+	}
+	movieInScope := movie.HasFilesWith(fileScope(sources))
 
 	actors, err := s.database.Actor.Query().
 		Where(actor.HasMoviesWith(movieInScope)).
@@ -913,14 +915,20 @@ func (s *Service) FilterOptions(ctx context.Context) (FilterOptions, error) {
 	}
 	result.Actors = namedOptions(actors)
 
-	result.Makers = s.distinctMovieNames(ctx, movieInScope, movie.FieldMakerName, movie.MakerNameNotNil(), movie.MakerNameNEQ(""))
-	result.Series = s.distinctMovieNames(ctx, movieInScope, movie.FieldSeriesName, movie.SeriesNameNotNil(), movie.SeriesNameNEQ(""))
+	result.Makers, err = s.distinctMovieNames(ctx, movieInScope, movie.FieldMakerName, movie.MakerNameNotNil(), movie.MakerNameNEQ(""))
+	if err != nil {
+		return result, err
+	}
+	result.Series, err = s.distinctMovieNames(ctx, movieInScope, movie.FieldSeriesName, movie.SeriesNameNotNil(), movie.SeriesNameNEQ(""))
+	if err != nil {
+		return result, err
+	}
 	return result, nil
 }
 
 // distinctMovieNames collects the distinct non-empty values of a movie name
 // column (maker/series) within the library scope, sorted for stable display.
-func (s *Service) distinctMovieNames(ctx context.Context, scope predicate.Movie, field string, extra ...predicate.Movie) []FilterOption {
+func (s *Service) distinctMovieNames(ctx context.Context, scope predicate.Movie, field string, extra ...predicate.Movie) ([]FilterOption, error) {
 	preds := append([]predicate.Movie{scope}, extra...)
 	names, err := s.database.Movie.Query().
 		Where(preds...).
@@ -929,9 +937,9 @@ func (s *Service) distinctMovieNames(ctx context.Context, scope predicate.Movie,
 		Select(field).
 		Strings(ctx)
 	if err != nil {
-		return []FilterOption{}
+		return nil, fmt.Errorf("list %s filter values: %w", field, err)
 	}
-	return namedOptions(names)
+	return namedOptions(names), nil
 }
 
 // namedOptions turns distinct names into filter options keyed by name. The

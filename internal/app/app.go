@@ -26,6 +26,7 @@ import (
 	"github.com/ppxb/miyabi/internal/javbus"
 	"github.com/ppxb/miyabi/internal/javlibrary"
 	"github.com/ppxb/miyabi/internal/library"
+	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/maintenance"
 	"github.com/ppxb/miyabi/internal/metadata"
@@ -47,33 +48,41 @@ import (
 const (
 	offlineSyncInterval  = 30 * time.Second
 	monitorCheckInterval = 5 * time.Minute
+	actorEnrichInterval  = 2 * time.Minute
+	// Finished tasks older than the retention window are pruned daily.
+	taskRetention     = 30 * 24 * time.Hour
+	taskPruneInterval = 24 * time.Hour
 	// Bound a remote offline submission after detaching from its caller.
 	offlineSubmitTimeout = 2 * time.Minute
 )
 
 // App is the composition root assembling services, background workers, and the HTTP server.
 type App struct {
-	cfg       *config.Config
-	logger    *slog.Logger
-	store     *database.Store
-	server    *http.Server
-	pools     []*tasks.Pool
-	offline   *offline.Service
-	monitors  *monitor.Service
-	driveSvc  *drive.Drive
-	play      *playback.Service
-	catalogue *catalogue.Service
-	extras    *catalogue.MovieExtras
-	scrape    *scrape.Service
-	metadata  *metadata.Service
-	embySvc   *emby.Service
-	library   *library.Service
-	export    *export.Manager
+	cfg         *config.Config
+	logger      *slog.Logger
+	store       *database.Store
+	server      *http.Server
+	pools       []*tasks.Pool
+	offline     *offline.Service
+	monitors    *monitor.Service
+	driveSvc    *drive.Drive
+	play        *playback.Service
+	catalogue   *catalogue.Service
+	metadata    *metadata.Service
+	embySvc     *emby.Service
+	library     *library.Service
+	export      *export.Manager
+	actorsSvc   *actors.Service
+	maintenance *maintenance.Service
+	extras      *catalogue.MovieExtras
+	scrape      *scrape.Service
 }
 
 // New initializes all services, database connections, and registers task handlers.
 // cfg must be initialized by config.Load or supplied with explicit configuration.
-func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
+// ctx covers startup work such as migrations and the actor backfills, so
+// cancelling it aborts a slow startup instead of blocking process exit.
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	rating, err := newExternalRating()
 	if err != nil {
 		return nil, fmt.Errorf("initialize movie rating: %w", err)
@@ -85,7 +94,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 			rating.Close()
 		}
 	}()
-	ctx := context.Background()
 	var cleanup []func()
 	defer func() {
 		if err != nil {
@@ -116,7 +124,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, fmt.Errorf("initialize drive service: %w", err)
 	}
 	cleanup = append(cleanup, driveSvc.Close)
-	sourceSvc := source.New(store.Client, driveSvc)
+	sourceSvc := source.New(store.Client, driveSvc, logger)
 
 	images, err := mediaimage.NewCache(cfg.DataDir)
 	if err != nil {
@@ -126,6 +134,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	exportMgr := export.NewManager(export.Config{
 		EmbyDir: cfg.EmbyDir, PublicURL: cfg.PublicURL, STRMToken: cfg.STRMToken,
 	})
+	driveSvc.SetExportDir(func() string { return exportMgr.Config().EmbyDir })
 	exportMgr.EnablePublicationRecovery(filepath.Join(cfg.DataDir, "export-publications"), func(publication *export.Publication) (bool, error) {
 		checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -139,14 +148,19 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		defer cancel()
 		return subtitleSvc.RecoverLocked(recoveryCtx, cfg)
 	})
-
 	playSvc := playback.New(store.Client, driveSvc, 8*time.Hour, sourceSvc.LocalRoots)
 	libSvc := library.New(store.Client, driveSvc, taskSvc, images, library.Options{
 		ExportManager: exportMgr,
 		Subtitles:     subtitleSvc,
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
+		// Cloud-provider risk control is account-wide; pause the scan between
+		// directory pages without slowing normal browsing or playback.
+		Pacing: scan.NewCooldownPacing(100, time.Minute, 3*time.Minute),
 	})
+	// Saving sources queues an incremental scan from the source service, which
+	// is constructed first because the library reads its source list.
+	sourceSvc.SetSyncScheduler(libSvc)
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, err
@@ -176,12 +190,14 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	fanza := providers.NewFANZA(proxy)
 	metadataSvc, err := metadata.New(ctx, store.Client,
 		fanza,
+		providers.NewAvwho(proxy),
 		providers.NewFC2(proxy),
 		providers.NewFC2DB(proxy),
 		providers.NewHEYZO(proxy),
 		providers.NewPacopacomama(proxy),
 		providers.NewJavDB(catalogueSvc),
 		providers.NewJavBus(javbusClient, proxy),
+		providers.NewJavBooks(proxy),
 		providers.NewR18(proxy),
 		providers.NewOnePondo(proxy),
 		providers.NewCodeAV(proxy),
@@ -204,6 +220,10 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, err
 	}
 	cleanup = append(cleanup, metadataSvc.Close)
+	// Discover details compose multi-source metadata with catalogue data and
+	// local recommendations; metadata is built after the catalogue because its
+	// JavDB provider consumes catalogue magnets.
+	catalogueSvc.SetMetadataResolver(metadataSvc)
 
 	mdczSvc, err := newMDCzExtension(ctx, store.Client, cfg.DataDir, metadataSvc)
 	if err != nil {
@@ -251,6 +271,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}, emby.Dependencies{
 		GFriends:          gfriendsClient,
 		Media:             mdczSvc,
+		Avatars:           actorsSvc,
 		ExportManager:     exportMgr,
 		ScheduleLocalScan: libSvc.ScheduleLocalScan,
 	})
@@ -336,29 +357,31 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	}
 
 	return &App{
-		cfg:       cfg,
-		logger:    logger,
-		store:     store,
-		server:    server,
-		pools:     pools,
-		offline:   offlineSvc,
-		monitors:  monitorSvc,
-		driveSvc:  driveSvc,
-		play:      playSvc,
-		catalogue: catalogueSvc,
-		extras:    extras,
-		scrape:    scrapeSvc,
-		metadata:  metadataSvc,
-		embySvc:   embySvc,
-		library:   libSvc,
-		export:    exportMgr,
+		cfg:         cfg,
+		logger:      logger,
+		store:       store,
+		server:      server,
+		pools:       pools,
+		offline:     offlineSvc,
+		monitors:    monitorSvc,
+		driveSvc:    driveSvc,
+		play:        playSvc,
+		catalogue:   catalogueSvc,
+		metadata:    metadataSvc,
+		embySvc:     embySvc,
+		library:     libSvc,
+		export:      exportMgr,
+		actorsSvc:   actorsSvc,
+		maintenance: maintenanceSvc,
+		extras:      extras,
+		scrape:      scrapeSvc,
 	}, nil
 }
 
 // start runs the startup side effects that New deliberately leaves out: the
 // account token refresh loop, the startup scans and the STRM rewrite. Sources
-// only get an incremental sync: new files are still discovered, but existing
-// movies are not all re-scraped on every start.
+// get a catalog sync: the root listing discovers new folders, while already
+// indexed movies are not re-listed or re-scraped on every start.
 func (a *App) start(ctx context.Context) {
 	a.driveSvc.StartAccountRefresh(ctx)
 	if err := a.library.ScheduleLocalScan(ctx); err != nil {
@@ -372,11 +395,21 @@ func (a *App) start(ctx context.Context) {
 	}
 }
 
-// Run runs the startup side effects, starts the task pools, the periodic
-// workers and the HTTP server, then blocks until ctx is cancelled or one of
-// them fails. Every exit path shuts the server down gracefully and waits for
-// the workers before returning.
+// Run binds the listening socket first, then runs the startup side effects,
+// starts the task pools, the periodic workers and the HTTP server, and blocks
+// until ctx is cancelled or one of them fails. Binding before the side effects
+// means a port conflict exits immediately instead of after scans and syncs
+// have already been queued. Every exit path shuts the server down gracefully
+// and waits for the workers before returning.
 func (a *App) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", a.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", a.cfg.Listen, err)
+	}
+	// Serve stops closing the listener once shutdown begins, so close it on
+	// every path, including a shutdown that races ahead of Serve.
+	defer listener.Close()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.server.BaseContext = func(net.Listener) context.Context { return ctx }
@@ -395,11 +428,31 @@ func (a *App) Run(ctx context.Context) error {
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
 	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "actor enrich", actorEnrichInterval, nil, a.actorsSvc.EnrichPending)
+	})
+	workers.Go(func() {
+		// av-league paces itself at one request a minute, so its queue needs its
+		// own worker instead of sharing a round budget with the quick providers.
+		tasks.RunPeriodic(ctx, a.logger, "actor enrich slow", actorEnrichInterval, nil, a.actorsSvc.EnrichSlowProviders)
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "prune finished tasks", taskPruneInterval, nil, func(ctx context.Context) error {
+			removed, err := a.maintenance.PruneTasks(ctx, time.Now().Add(-taskRetention))
+			if err != nil {
+				return err
+			}
+			if removed > 0 {
+				a.logger.InfoContext(ctx, "pruned finished tasks", "count", removed)
+			}
+			return nil
+		})
+	})
 
 	serverError := make(chan error, 1)
 	go func() {
 		a.logger.Info("HTTP server started", "address", a.cfg.Listen)
-		serverError <- a.server.ListenAndServe()
+		serverError <- a.server.Serve(listener)
 	}()
 
 	var runError error
@@ -430,6 +483,7 @@ func (a *App) Run(ctx context.Context) error {
 func (a *App) Close() error {
 	a.extras.Close()
 	a.scrape.Close()
+	a.offline.Close()
 	a.embySvc.Close()
 	a.metadata.Close()
 	a.catalogue.Close()

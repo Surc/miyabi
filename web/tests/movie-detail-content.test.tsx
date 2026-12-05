@@ -55,9 +55,7 @@ test('saved library metadata renders without a JavDB identity or lookup', () => 
           avatar: ''
         }
       ],
-      tags: [
-        { provider: 'fanza', id: 'genre', name: 'Saved tag', name_zht: '字幕漢化', category_id: '' }
-      ],
+      tags: [{ provider: 'fanza', id: 'genre', name: 'Saved tag', category_id: '' }],
       preview_images: [],
       preview_video: '',
       magnets_count: 0,
@@ -135,14 +133,14 @@ test.each([
   )
 })
 
-test('known JavDB identities open details without a code lookup', () => {
-  renderToStaticMarkup(<MovieDetailContent movie={{ id: 'javdb-movie' }} />)
-  expect(useDiscoverMovie).toHaveBeenCalledWith('javdb-movie', undefined)
+test('known identities open details by id', () => {
+  renderToStaticMarkup(<MovieDetailContent movie={{ id: 'catalogue-movie' }} />)
+  expect(useDiscoverMovie).toHaveBeenCalledWith('catalogue-movie', undefined, undefined)
 })
 
 test('code targets open detail directly by code without a lookup step', () => {
   renderToStaticMarkup(<MovieDetailContent movie={{ code: 'ABP-123' }} />)
-  expect(useDiscoverMovie).toHaveBeenCalledWith('ABP-123', 'ABP-123')
+  expect(useDiscoverMovie).toHaveBeenCalledWith('ABP-123', 'ABP-123', undefined)
   expect(useDiscoverMagnets).toHaveBeenCalledWith('ABP-123', 'ABP-123')
   expect(useRecordMovieView).toHaveBeenCalledWith('ABP-123')
 })

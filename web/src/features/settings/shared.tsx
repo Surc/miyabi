@@ -21,9 +21,24 @@ export function SettingsCard({ children }: { children: ReactNode }) {
   )
 }
 
-/** Placeholder for a settings section while its data loads. */
-export function SettingsLoading() {
-  return <Skeleton className="h-4 w-40" />
+/** Placeholder rows matching the shape of SettingRow while a section loads. */
+export function SettingsLoading({ rows = 3 }: { rows?: number }) {
+  return (
+    <div className="space-y-6" aria-hidden>
+      {Array.from({ length: rows }, (_, index) => (
+        <div
+          key={index}
+          className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6"
+        >
+          <div className="flex min-w-0 flex-col gap-2">
+            <Skeleton className="h-4 w-32 max-w-full" />
+            <Skeleton className="h-3 w-56 max-w-full" />
+          </div>
+          <Skeleton className="h-8 w-28 shrink-0" />
+        </div>
+      ))}
+    </div>
+  )
 }
 
 export function SettingsSection({
@@ -39,11 +54,11 @@ export function SettingsSection({
 }) {
   return (
     <section className="space-y-5">
-      <h2 className="flex items-center gap-2 text-sm font-semibold">
+      <h2 className="flex items-center gap-2 text-lg font-semibold">
         <span className="text-muted-foreground [&_svg]:size-4">{icon}</span>
         {title}
       </h2>
-      {description ? <p className="text-muted-foreground">{description}</p> : null}
+      {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
       {children}
     </section>
   )

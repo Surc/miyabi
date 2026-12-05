@@ -8,21 +8,22 @@ import { movieDisplayTitle } from './display-title'
 
 export function MovieCard({
   movie,
-  description,
   coverOverlay,
-  titleTooltip = true,
   state,
-  hideContent = false,
+  description,
+  titleTooltip = true,
+  hideContent,
   children
 }: {
   movie: { code: string; title: string; cover?: string }
-  description?: ReactNode
   coverOverlay?: ReactNode
-  titleTooltip?: boolean
   state?: ReactNode
+  description?: ReactNode
+  titleTooltip?: boolean
   hideContent?: boolean
   children?: ReactNode
 }) {
+  const showContent = !(hideContent ?? (coverOverlay != null && description == null && children == null))
   const title = movieDisplayTitle(movie.code, movie.title)
   const heading = <h3 className="truncate text-sm leading-5 font-semibold">{title}</h3>
   return (
@@ -40,7 +41,7 @@ export function MovieCard({
         </div>
         {coverOverlay}
       </div>
-      {hideContent ? null : (
+      {showContent ? (
         <CardContent className="min-w-0 space-y-2 p-3">
           {titleTooltip ? <OverflowTooltip content={title}>{heading}</OverflowTooltip> : heading}
           {description != null ? (
@@ -48,7 +49,7 @@ export function MovieCard({
           ) : null}
           {children ? <div className="flex flex-wrap gap-1.5">{children}</div> : null}
         </CardContent>
-      )}
+      ) : null}
     </Card>
   )
 }

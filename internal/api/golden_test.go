@@ -49,7 +49,7 @@ func goldenMovie() domain.Movie {
 			{ID: "actor-1", Name: "Actor", Gender: "female", Avatar: "https://media.example/actor.jpg"},
 			{ID: "actor-2", Name: "Actor Two", Gender: "male", Avatar: "https://media.example/actor-two.jpg"},
 		},
-		Tags:     []domain.Tag{{ID: "tag-1", Name: "Tag", NameZHT: "標籤", CategoryID: "category-1"}},
+		Tags:     []domain.Tag{{ID: "tag-1", Name: "Tag", CategoryID: "category-1"}},
 		Series:   &domain.Series{ID: "series-1", Name: "Series"},
 		Maker:    &domain.Maker{ID: "maker-1", Name: "Maker"},
 		Director: &domain.Director{ID: "director-1", Name: "Director"},
@@ -79,6 +79,11 @@ func (goldenDiscover) MovieDetail(context.Context, string) (catalogue.MovieDetai
 	}, nil
 }
 
+// The golden path uses an invalid code, so the catalogue fallback applies.
+func (goldenDiscover) DetailWithRecommendations(ctx context.Context, id, _ string) (catalogue.MovieDetail, error) {
+	return goldenDiscover{}.MovieDetail(ctx, id)
+}
+
 func (goldenDiscover) MovieStates(context.Context, []catalogue.MovieIdentity) ([]catalogue.MovieStateItem, error) {
 	return []catalogue.MovieStateItem{
 		{ID: "movie-exact", LibraryID: 7, State: catalogue.MovieInLibrary},
@@ -96,10 +101,6 @@ func (goldenDiscover) MagnetsByCode(context.Context, string, string) ([]catalogu
 			HD: true, FilesCount: 2, CreatedAt: "2026-08-02",
 			Sources: []string{"javbus"}, Tags: []string{"高清", "4K"}, Inferred: true}, URI: "magnet:?xt=urn:btih:0000000000000000000000000000000000000002"},
 	}, nil
-}
-
-func (goldenDiscover) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	return []domain.TagCategory{{ID: "category-1", Name: "主題", Tags: []domain.TagOption{{ID: "tag-1", Name: "Tag"}, {ID: "tag-2", Name: "Other"}}}}, nil
 }
 
 type goldenLibrary struct {
@@ -239,7 +240,6 @@ func TestResponseContractsMatchGoldenFiles(t *testing.T) {
 		{name: "discover_magnets", method: http.MethodGet, path: "/api/discover/movies/movie-exact/magnets?code=SSIS-001"},
 		{name: "discover_movie_states", method: http.MethodPost, path: "/api/discover/movie-states",
 			body: `{"movies":[{"id":"movie-exact","code":"ABP-123"},{"id":"movie-near","code":"ABP-124"},{"id":"movie-saving","code":"SONE-001"}]}`},
-		{name: "discover_tags", method: http.MethodGet, path: "/api/discover/tags?zone=censored"},
 		{name: "library_movies", method: http.MethodGet, path: "/api/library/movies"},
 		{name: "tasks", method: http.MethodGet, path: "/api/tasks"},
 		{name: "offline_tasks", method: http.MethodGet, path: "/api/offline/tasks"},

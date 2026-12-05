@@ -5,10 +5,16 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 )
+
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.TestMode)
+	os.Exit(m.Run())
+}
 
 type testPayload struct {
 	Name string `json:"name" form:"name" uri:"name" binding:"required"`
@@ -100,6 +106,17 @@ func TestHelpersBindingAndResponses(t *testing.T) {
 
 		if w.Code != http.StatusCreated {
 			t.Fatalf("expected 201, got %d", w.Code)
+		}
+	})
+
+	t.Run("nil success responds 204", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := gin.New()
+		r.DELETE("/test", func(c *gin.Context) { respond(c, nil, nil) })
+
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/test", nil))
+		if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+			t.Fatalf("status = %d body = %q", w.Code, w.Body)
 		}
 	})
 

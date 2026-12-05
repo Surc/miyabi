@@ -135,6 +135,9 @@ func (q *Queue) Finish(ctx context.Context, id int, runError error) error {
 			}
 		}
 		if registered && handler.Retry != nil {
+			// The HTTP transport already retried transient I/O and 429 briefly.
+			// This layer only defers work the upstream asked us to reschedule,
+			// so a worker never waits out a long Retry-After.
 			if wait, retry := handler.Retry(runError); retry && record.RetryCount < MaxRetries {
 				// Backoff starts at 15s; jitter avoids a simultaneous retry burst.
 				delay := (15 * time.Second) << record.RetryCount
@@ -163,6 +166,28 @@ func (q *Queue) Finish(ctx context.Context, id int, runError error) error {
 	}
 	q.bus.publish(change)
 	q.bus.WakePool(kind)
+	return nil
+}
+
+// Fail records a task as failed when its outcome could not be stored through
+// Finish. The completion hook is skipped: it is what failed, and repeating it
+// would keep the task running forever. The task stays retryable by the user.
+func (q *Queue) Fail(ctx context.Context, id int, cause error) error {
+	message := cause.Error()
+	var public interface{ PublicMessage() string }
+	if errors.As(cause, &public) {
+		message = public.PublicMessage()
+	}
+	changed, err := q.database.Task.Update().
+		Where(task.IDEQ(id), task.StatusEQ(task.StatusRunning)).
+		SetStatus(task.StatusFailed).SetError(message).ClearRetryAt().Save(ctx)
+	if err != nil {
+		return fmt.Errorf("fail task %d: %w", id, err)
+	}
+	if changed > 0 {
+		q.bus.NotifyUI()
+		q.bus.WakePool()
+	}
 	return nil
 }
 

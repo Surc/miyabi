@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
 )
 
 var ErrLoginRequired = errors.New("JavDB login required")
@@ -44,10 +44,6 @@ func accountDisabled(body []byte) bool {
 	var envelope wireEnvelope
 	return json.Unmarshal(body, &envelope) == nil &&
 		(&APIError{Action: envelope.Action, Message: envelope.Message}).Is(ErrAccountDisabled)
-}
-
-func trustedSessionHost(host string) bool {
-	return strings.HasPrefix(host, "https://") && slices.Contains(bootstrapHosts, host)
 }
 
 func (c *Client) SetSessionToken(token string, status SessionStatus) {
@@ -91,7 +87,7 @@ func (c *Client) CheckSession(ctx context.Context) (SessionStatus, error) {
 // retry or switch routes after receiving an authenticated response.
 func (c *Client) getSessionJSON(ctx context.Context, path string, params url.Values, destination any) error {
 	return c.sendSessionRequest(ctx, func(token string) error {
-		transport, err := c.sessionTransport(ctx)
+		transport, err := c.sessionTransport()
 		if err != nil {
 			return err
 		}
@@ -139,7 +135,7 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 	if err := c.waitCooldown(ctx, deadline); err != nil {
 		return "", err
 	}
-	transport, err := c.sessionTransport(ctx)
+	transport, err := c.sessionTransport()
 	if err != nil {
 		return "", err
 	}
@@ -152,24 +148,19 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 	return token, err
 }
 
-func (c *Client) sessionTransport(ctx context.Context) (*transport, error) {
-	var host string
-	if current := c.current.Load(); current != nil && trustedSessionHost(current.host) {
-		host = current.host
-	} else {
-		probeCtx, cancel := context.WithTimeout(ctx, 3*c.options.Timeout)
-		defer cancel()
-		status, err := selectRoute(probeCtx, routeSelection{bootstrapOnly: true}, c.probe)
-		if err != nil {
-			return nil, err
-		}
-		host = status.Host
-	}
-	if !trustedSessionHost(host) {
-		return nil, domain.E(domain.KindUpstream, "没有可用于登录的 JavDB HTTPS 入口", nil)
-	}
+func (c *Client) sessionTransport() (*transport, error) {
 	// Keep any response cookies out of the anonymous client's cookie jar.
-	return newTransport(host, c.proxyURL(), c.options)
+	var proxy *url.URL
+	if c.options.Proxy != nil {
+		proxy = c.options.Proxy.Resolve()
+	}
+	client, err := netx.NewFingerprintClient(netx.FingerprintOptions{
+		Timeout: c.options.Timeout, Proxy: proxy, CookieJar: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return newTransport(apiBaseURL, client, c.options)
 }
 
 func (t *transport) login(ctx context.Context, username, password string) (string, error) {

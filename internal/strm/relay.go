@@ -1,11 +1,13 @@
 // Package strm resolves the fixed URLs written into exported .strm files to
-// short-lived 115 media URLs, so Emby clients stream directly from the 115 CDN.
+// short-lived storage media URLs, so Emby clients stream directly from the
+// upstream CDN.
 package strm
 
 import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
@@ -14,10 +16,10 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-// originalDefinition marks the untranscoded source among 115 playback streams.
+// originalDefinition marks the untranscoded source among playback streams.
 const originalDefinition = 100
 
-// Relay exchanges indexed 115 video IDs for playable media URLs.
+// Relay exchanges indexed video IDs for playable media URLs.
 type Relay struct {
 	database *ent.Client
 	drive    *drive.Drive
@@ -45,6 +47,30 @@ func (relay *Relay) StreamURL(ctx context.Context, fileID, userAgent string) (st
 	return bestStream(media.Streams), nil
 }
 
+// MPVTargets returns the video URL and the stable relay URL for an external
+// player. Local files use the local endpoint; providers with directly playable
+// URLs hand them out when available; other providers keep the relay so
+// short-lived signed URLs are resolved at playback time.
+func (relay *Relay) MPVTargets(ctx context.Context, fileID, provider string, local bool, base, token, userAgent string) (videoURL, relayURL string) {
+	if local {
+		return tokenURL(base+"/api/play-local/"+fileID, token), ""
+	}
+	relayURL = tokenURL(base+"/api/strm/play/"+fileID, token)
+	if provider == drive.ProviderGuangya || provider == drive.ProviderPikPak {
+		if direct, err := relay.StreamURL(ctx, fileID, userAgent); err == nil && direct != "" {
+			return direct, relayURL
+		}
+	}
+	return relayURL, relayURL
+}
+
+func tokenURL(address, token string) string {
+	if token == "" {
+		return address
+	}
+	return address + "?token=" + url.QueryEscape(token)
+}
+
 // bestStream prefers the original stream, then the highest transcoded resolution.
 func bestStream(sources []pan.PlaySource) string {
 	var best string
@@ -61,31 +87,36 @@ func bestStream(sources []pan.PlaySource) string {
 	return best
 }
 
-// Probe forwards a HEAD request to the 115 CDN so media servers can read
-// stream metadata without following the redirect.
-func (relay *Relay) Probe(ctx context.Context, address string, headers http.Header) (*http.Response, error) {
-	return relay.drive.OpenMedia(ctx, http.MethodHead, address, headers)
+// Probe forwards a HEAD request through the client that owns the indexed file,
+// so every provider's media is probed by its own client.
+func (relay *Relay) Probe(ctx context.Context, fileID, address string, headers http.Header) (*http.Response, error) {
+	record, err := relay.indexedFile(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	return relay.drive.OpenMediaFor(ctx, record.AccountID, http.MethodHead, address, headers)
 }
 
-// sessionForFile opens the session for the 115 account that owns the indexed
-// video, so STRM streams also work for files from any account.
-func (relay *Relay) sessionForFile(ctx context.Context, fileID string) (drive.Session, domain.LibrarySource, string, error) {
+func (relay *Relay) indexedFile(ctx context.Context, fileID string) (*ent.File, error) {
 	record, err := relay.database.File.Query().Where(file.FileIDEQ(fileID)).
 		Select(file.FieldAccountID, file.FieldRootID, file.FieldPickCode).First(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
-			return nil, domain.LibrarySource{}, "", domain.E(domain.KindNotFound, "视频索引不存在，请重新扫描媒体库", err)
+			return nil, domain.E(domain.KindNotFound, "视频索引不存在，请重新扫描媒体库", err)
 		}
-		return nil, domain.LibrarySource{}, "", fmt.Errorf("read indexed video: %w", err)
+		return nil, fmt.Errorf("read indexed video: %w", err)
 	}
-	source, ok, err := relay.drive.Mount(ctx, record.AccountID)
+	return record, nil
+}
+
+// sessionForFile opens the session for the storage account that owns the
+// indexed video, so STRM streams also work for files from any account.
+func (relay *Relay) sessionForFile(ctx context.Context, fileID string) (drive.Session, domain.LibrarySource, string, error) {
+	record, err := relay.indexedFile(ctx, fileID)
 	if err != nil {
 		return nil, domain.LibrarySource{}, "", err
 	}
-	if !ok || source.Directory.ID != record.RootID {
-		return nil, domain.LibrarySource{}, "", drive.ErrSourceChanged
-	}
-	sess, err := relay.drive.OpenSource(ctx, source)
+	sess, source, err := relay.drive.OpenFileSource(ctx, record.AccountID, record.RootID)
 	if err != nil {
 		return nil, domain.LibrarySource{}, "", err
 	}

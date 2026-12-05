@@ -13,15 +13,18 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/localscanentry"
+	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/subtitle"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
+	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
@@ -34,15 +37,16 @@ type LocalScanResult struct {
 	MoviesAdded     int    `json:"movies_added"`
 	NFORead         int    `json:"nfo_read"`
 	PendingMovieIDs []int  `json:"-"`
+	RemovedFiles    int    `json:"removed_files"`
+	RemovedMovies   int    `json:"removed_movies"`
+	pending         map[int]struct{}
 }
 
 func (r *LocalScanResult) addPending(movieID int) {
-	for _, existing := range r.PendingMovieIDs {
-		if existing == movieID {
-			return
-		}
+	if r.pending == nil {
+		r.pending = make(map[int]struct{})
 	}
-	r.PendingMovieIDs = append(r.PendingMovieIDs, movieID)
+	r.pending[movieID] = struct{}{}
 }
 
 // LocalScanner scans a local directory structure containing .strm and video files.
@@ -78,6 +82,7 @@ type dirGroup struct {
 }
 
 // Scan checks file metadata under rootDir and imports new or changed media.
+// Missing indexed media are reconciled only after the walk finishes.
 func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResult, error) {
 	return s.ScanWithProgress(ctx, rootDir, s.exports != nil, LocalScanResult{}, nil)
 }
@@ -104,22 +109,13 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 		return nil, fmt.Errorf("local path %s is not a directory", rootDir)
 	}
 
-	entries, err := s.db.LocalScanEntry.Query().Where(localscanentry.RootEQ(rootDir),
-		localscanentry.HasFileWith(file.HasMovie())).
-		Select(localscanentry.FieldPath, localscanentry.FieldFingerprint).All(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("load local scan index: %w", err)
-	}
-	indexed := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		indexed[entry.Path] = entry.Fingerprint
-	}
-
 	result := previous
 	result.FilesScanned = 0
 	dirs := make(map[string]*dirGroup)
 	const pauseCheckInterval = 500 * time.Millisecond
 	nextPauseCheck := time.Now().Add(pauseCheckInterval)
+	mediaSeen := 0
+	var hasImages bool
 
 	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -159,10 +155,12 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 		group.info[path] = info
 		switch {
 		case media:
+			mediaSeen++
 			group.mediaFiles = append(group.mediaFiles, info)
 		case nfo:
 			group.nfoFiles = append(group.nfoFiles, path)
 		case image:
+			hasImages = true
 			group.imageFiles = append(group.imageFiles, path)
 		case sub:
 			group.subFiles = append(group.subFiles, path)
@@ -171,6 +169,25 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 	})
 	if err != nil {
 		return nil, fmt.Errorf("walk local directory %s: %w", rootDir, err)
+	}
+	entryQuery := s.db.LocalScanEntry.Query().Where(localscanentry.RootEQ(rootDir), localscanentry.HasFileWith(file.HasMovie()))
+	entryQuery.Select(localscanentry.FieldPath, localscanentry.FieldFingerprint)
+	checkArtwork := hasImages && s.images != nil
+	if checkArtwork {
+		entryQuery.WithFile(func(query *ent.FileQuery) {
+			query.Select(file.FieldMovieID)
+			query.WithMovie(func(query *ent.MovieQuery) {
+				query.Select(movie.FieldPoster, movie.FieldCover, movie.FieldFanarts, movie.FieldManualCode)
+			})
+		})
+	}
+	entries, err := entryQuery.All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load local scan index: %w", err)
+	}
+	indexed := make(map[string]*ent.LocalScanEntry, len(entries))
+	for _, entry := range entries {
+		indexed[entry.Path] = entry
 	}
 
 	batch := make([]localMedia, 0, localScanBatchSize)
@@ -236,10 +253,19 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 				info:     group.info,
 			}
 			candidate.fingerprint = localFingerprint(candidate, media)
-			previousFingerprint, known := indexed[rel]
-			candidate.indexed = known
-			if candidate.fingerprint == previousFingerprint {
-				continue
+			if previous := indexed[rel]; previous != nil {
+				candidate.indexed = true
+				if candidate.fingerprint == previous.Fingerprint {
+					if !checkArtwork || posterPath == "" {
+						continue
+					}
+					if source := previous.Edges.File; source != nil && source.Edges.Movie != nil {
+						film := source.Edges.Movie
+						if exists, err := s.images.Exists(scrape.MovieArtwork(film)); film.ManualCode != "" || err == nil && exists {
+							continue
+						}
+					}
+				}
 			}
 			batch = append(batch, candidate)
 			if len(batch) == localScanBatchSize {
@@ -256,6 +282,18 @@ func (s *LocalScanner) ScanWithProgress(ctx context.Context, rootDir string, fro
 			return nil, err
 		}
 	}
+	removedFiles, removedMovies, err := s.removeStaleLocalFiles(ctx, rootDir, mediaSeen)
+	if err != nil {
+		return nil, err
+	}
+	result.RemovedFiles, result.RemovedMovies = removedFiles, removedMovies
+	// Publish the deduplicated IDs in a stable order: directories are visited
+	// through a map, so the insertion order is not deterministic.
+	result.PendingMovieIDs = make([]int, 0, len(result.pending))
+	for movieID := range result.pending {
+		result.PendingMovieIDs = append(result.PendingMovieIDs, movieID)
+	}
+	slices.Sort(result.PendingMovieIDs)
 	return &result, nil
 }
 
@@ -275,6 +313,60 @@ func localFingerprint(media localMedia, mediaInfo fs.FileInfo) string {
 		write(path, media.info[path])
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// removeStaleLocalFiles deletes local file rows under rootDir whose path no
+// longer exists, then removes movies left without any files. Local sources
+// share one root, so the path scopes the delete to the scanned directory.
+func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string, mediaSeen int) (removedFiles, removedMovies int, err error) {
+	prefix := strings.TrimSuffix(rootDir, string(filepath.Separator)) + string(filepath.Separator)
+	indexed := file.And(
+		file.AccountIDEQ(domain.LocalAccountID),
+		file.RootIDEQ(domain.LocalAccountID),
+		func(selector *sql.Selector) {
+			selector.Where(sql.ExprP("substr("+selector.C(file.FieldPath)+", 1, length(?)) = ?", prefix, prefix))
+		},
+	)
+	// Inspect the disk outside the write transaction: SQLite's writer lock is
+	// taken up front, and slow volumes must not hold it while paths are checked.
+	records, err := s.db.File.Query().Where(indexed).Select(file.FieldID, file.FieldPath).All(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
+	}
+	var missing []int
+	for _, record := range records {
+		// A file that still exists is kept even when this walk could not
+		// identify it, so a temporary NFO or stat failure cannot drop it.
+		info, statErr := os.Stat(record.Path)
+		if os.IsNotExist(statErr) || statErr == nil && info.IsDir() {
+			missing = append(missing, record.ID)
+		}
+	}
+	if len(missing) == 0 {
+		return 0, 0, nil
+	}
+	if mediaSeen == 0 {
+		// No media file anywhere in the walk usually means the volume is not
+		// mounted; deleting every indexed file then would empty the library.
+		return 0, 0, domain.E(domain.KindInvalid, "本地目录为空，已保留现有索引；请确认存储已挂载后重新扫描", nil)
+	}
+	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
+		movieIDs, err := tx.File.Query().Where(file.IDIn(missing...)).QueryMovie().IDs(ctx)
+		if err != nil {
+			return fmt.Errorf("find removed local movie files: %w", err)
+		}
+		removedFiles, err = tx.File.Delete().Where(file.IDIn(missing...)).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("remove missing local file indexes: %w", err)
+		}
+		codes, err := removeUnreferencedMovies(ctx, tx, movieIDs)
+		if err != nil {
+			return err
+		}
+		removedMovies = len(codes)
+		return nil
+	})
+	return removedFiles, removedMovies, err
 }
 
 func isImageFile(name string) bool {
@@ -370,9 +462,50 @@ func findMatchingSubtitles(stem string, subFiles []string, singleVideo bool) []s
 	return matches
 }
 
+// localSubtitleIndex answers indexLocalSubtitle's duplicate checks from one
+// query per batch. Rows created by the same transaction are added as they
+// appear, so later files in the batch still see them.
+type localSubtitleIndex struct {
+	paths  map[localSubtitlePath]bool
+	tracks map[localSubtitleTrack]bool
+}
+
+type localSubtitlePath struct {
+	movieID int
+	path    string
+}
+
+type localSubtitleTrack struct {
+	movieID  int
+	language string
+	version  string
+	format   string
+}
+
+func loadLocalSubtitleIndex(ctx context.Context, tx *ent.Tx, movieIDs []int) (*localSubtitleIndex, error) {
+	index := &localSubtitleIndex{
+		paths:  make(map[localSubtitlePath]bool),
+		tracks: make(map[localSubtitleTrack]bool),
+	}
+	if len(movieIDs) == 0 {
+		return index, nil
+	}
+	records, err := tx.Subtitle.Query().Where(subtitle.MovieIDIn(movieIDs...)).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load local subtitles: %w", err)
+	}
+	for _, record := range records {
+		index.paths[localSubtitlePath{record.MovieID, record.StoragePath}] = true
+		if record.SourceURL != "" {
+			index.tracks[localSubtitleTrack{record.MovieID, record.Language, record.VersionTag, record.Format}] = true
+		}
+	}
+	return index, nil
+}
+
 // indexLocalSubtitle records a subtitle already beside a local .strm. A copy
 // exported for a downloaded track of the same kind is not a second track.
-func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath string) error {
+func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, index *localSubtitleIndex, movieID int, subPath string) error {
 	name := filepath.Base(subPath)
 	format := subtitlemeta.Format(filepath.Ext(name))
 	if format == "" {
@@ -380,14 +513,16 @@ func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath st
 	}
 	language := string(subtitlemeta.DetectLanguage(name, ""))
 	version := string(subtitlemeta.DetectVersion(name))
-	exists, err := tx.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.Or(
-		subtitle.StoragePathEQ(subPath),
-		subtitle.And(subtitle.SourceURLNEQ(""), subtitle.LanguageEQ(language), subtitle.VersionTagEQ(version), subtitle.FormatEQ(format)),
-	)).Exist(ctx)
-	if err != nil || exists {
+	pathKey := localSubtitlePath{movieID, subPath}
+	trackKey := localSubtitleTrack{movieID, language, version, format}
+	if index.paths[pathKey] || index.tracks[trackKey] {
+		return nil
+	}
+	if err := tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
+		SetLanguage(language).SetVersionTag(version).
+		SetSource("local").SetStoragePath(subPath).Exec(ctx); err != nil {
 		return err
 	}
-	return tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
-		SetLanguage(language).SetVersionTag(version).
-		SetSource("local").SetStoragePath(subPath).Exec(ctx)
+	index.paths[pathKey] = true
+	return nil
 }

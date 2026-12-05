@@ -292,11 +292,22 @@ func TestClientContextErrorsDoNotDisableSource(t *testing.T) {
 					if stage == "magnets" {
 						requestPath = "/ajax/uncledatoolsbyajax.php"
 					}
+					release := make(chan struct{})
+					flightDone := make(chan struct{})
 					mock.handlers[requestPath] = func(req *http.Request) (*http.Response, error) {
 						if canceled {
 							cancel()
 						}
-						<-req.Context().Done()
+						if stage == "detail" {
+							// The shared flight must not inherit the caller's cancellation.
+							<-release
+							if err := req.Context().Err(); err != nil {
+								t.Errorf("shared flight inherited caller cancellation: %v", err)
+							}
+							close(flightDone)
+						} else {
+							<-req.Context().Done()
+						}
 						return nil, errors.New("transport interrupted")
 					}
 					client, err := New(Options{testClient: mock})
@@ -305,6 +316,11 @@ func TestClientContextErrorsDoNotDisableSource(t *testing.T) {
 					}
 					defer client.Close()
 					_, err = client.Find(ctx, domain.MovieRef{Code: "SSIS-001"})
+					if stage == "detail" {
+						// Release the shared flight before touching the mock's lock.
+						close(release)
+						<-flightDone
+					}
 					want := context.DeadlineExceeded
 					if canceled {
 						want = context.Canceled
@@ -459,10 +475,14 @@ func TestClient_ProxyManagerIntegration(t *testing.T) {
 	defer client.Close()
 
 	// Updating proxy should notify watchProxy without panic or hang.
-	manager.Update(netx.ProxyConfig{
+	normalized, proxyURL, err := netx.Normalize(netx.ProxyConfig{
 		Enabled: true,
 		URL:     "http://127.0.0.1:18888",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.Apply(normalized, proxyURL)
 
 	time.Sleep(50 * time.Millisecond)
 

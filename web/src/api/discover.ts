@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { apiGet } from './client'
 import type { Cached } from './browse-cache'
@@ -37,7 +37,7 @@ export type Tag = {
   provider?: string
   id: string
   name: string
-  name_zht: string
+  name_zht?: string
   category_id: string
 }
 
@@ -97,12 +97,6 @@ export type DiscoverMagnet = {
   inferred?: boolean
 }
 
-export type TagCategory = {
-  id: string
-  name: string
-  tags: NamedEntity[]
-}
-
 export type BrowseMoviesParams = {
   zone?: Zone
   entityType?: EntityType
@@ -124,8 +118,14 @@ export type SearchMoviesParams = {
   sameCode?: true
 }
 
-export function useDiscoverMovies(params: BrowseMoviesParams) {
-  return useQuery({
+export type TagCategory = {
+  id: string
+  name: string
+  tags: Array<{ id: string; name: string }>
+}
+
+export function discoverMoviesOptions(params: BrowseMoviesParams) {
+  return queryOptions({
     queryKey: discoverKeys.movies(params),
     placeholderData: keepPreviousData,
     // Matches the server's one-minute list cache: revisiting a page or tab
@@ -152,14 +152,18 @@ export function useDiscoverMovies(params: BrowseMoviesParams) {
   })
 }
 
-export function useDiscoverMovie(id: string, code?: string) {
+export function useDiscoverMovies(params: BrowseMoviesParams) {
+  return useQuery(discoverMoviesOptions(params))
+}
+
+export function useDiscoverMovie(id: string, code?: string, javdbId?: string) {
   const queryClient = useQueryClient()
   const query = useQuery({
-    queryKey: discoverKeys.movie(id),
+    queryKey: discoverKeys.movie(id, javdbId),
     queryFn: ({ signal }) =>
       apiGet<DiscoverMovieDetail>(
         `/api/discover/movies/${encodeURIComponent(id)}`,
-        code ? { code } : undefined,
+        code || javdbId ? { code, javdb_id: javdbId } : undefined,
         signal
       ),
     staleTime: 5 * 60_000,

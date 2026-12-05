@@ -21,9 +21,7 @@ func (Tag) Fields() []ent.Field {
 		field.String("source_id").NotEmpty(),
 		field.String("name").
 			NotEmpty(),
-		field.String("name_zht").
-			Optional().
-			Nillable(),
+		field.String("name_zht").Optional().Nillable(),
 		field.String("category_id").Default(""),
 	}
 }

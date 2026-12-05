@@ -1,18 +1,14 @@
 package pan
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/netx"
-	"golang.org/x/time/rate"
 )
 
 const (
@@ -29,144 +25,18 @@ type Client struct {
 const (
 	// requestTimeout bounds network I/O after throttling; media transfers only bound the
 	// wait for response headers because video bodies stream for hours.
-	requestTimeout = 35 * time.Second
-	// requestGap keeps the client under the 4 req/s that 115 tolerates safely.
-	requestGap = 250 * time.Millisecond
-	// maxInFlight bounds concurrent in-flight requests to avoid tripping 115 risk control.
-	maxInFlight = 2
+	requestTimeout = netx.DefaultTimeout
+	// requestGap is retained for tests that assert the shared throttle policy.
+	requestGap = netx.DefaultRequestGap
 )
-
-type panTransport struct {
-	base       http.RoundTripper
-	limiter    *rate.Limiter
-	inFlight   chan struct{}
-	mu         sync.Mutex
-	retryAfter time.Time
-}
-
-func newPanTransport(base http.RoundTripper, limiter *rate.Limiter, maxConcurrent int) *panTransport {
-	return &panTransport{
-		base:     base,
-		limiter:  limiter,
-		inFlight: make(chan struct{}, maxConcurrent),
-	}
-}
-
-func (t *panTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 1. Limit concurrent in-flight requests
-	select {
-	case t.inFlight <- struct{}{}:
-		defer func() { <-t.inFlight }()
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
-	}
-
-	// Wait for the shared deadline before rate limiting each attempt. Recheck
-	// after both waits: another in-flight response may extend the deadline.
-	for {
-		t.mu.Lock()
-		remaining := time.Until(t.retryAfter)
-		t.mu.Unlock()
-		if remaining > 0 {
-			timer := time.NewTimer(remaining)
-			select {
-			case <-timer.C:
-			case <-req.Context().Done():
-				timer.Stop()
-				return nil, req.Context().Err()
-			}
-			continue
-		}
-		if err := t.limiter.Wait(req.Context()); err != nil {
-			return nil, err
-		}
-		t.mu.Lock()
-		blocked := time.Now().Before(t.retryAfter)
-		t.mu.Unlock()
-		if !blocked {
-			break
-		}
-	}
-
-	// Start the I/O deadline only after admission and shared backoff. Keep it
-	// alive until the response body is consumed or closed.
-	ctx, cancel := context.WithTimeout(req.Context(), requestTimeout)
-	resp, err := t.base.RoundTrip(req.Clone(ctx))
-	if err != nil {
-		cancel()
-	} else if resp != nil {
-		resp.Body = &timedResponseBody{ReadCloser: resp.Body, cancel: cancel}
-	} else {
-		cancel()
-	}
-	if err == nil && resp != nil {
-		if wait := domain.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); wait > 0 {
-			t.mu.Lock()
-			until := time.Now().Add(wait)
-			if until.After(t.retryAfter) {
-				t.retryAfter = until
-			}
-			t.mu.Unlock()
-		}
-	}
-	return resp, err
-}
-
-type timedResponseBody struct {
-	io.ReadCloser
-	cancel context.CancelFunc
-}
-
-func (b *timedResponseBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err != nil {
-		b.cancel()
-	}
-	return n, err
-}
-
-func (b *timedResponseBody) Close() error {
-	defer b.cancel()
-	return b.ReadCloser.Close()
-}
 
 // New creates a 115 client. 115 is always reached directly: routing it through
 // the upstream proxy is slower and trips risk control.
 func New() *Client {
-	// panTransport starts the timeout after shared throttling; a Client timeout
-	// here would also count Retry-After waits against the I/O budget.
-	httpClient := netx.NewDirectRestyClient(netx.RestyOptions{}).SetTimeout(0).SetPreRequestHook(preserveEmptyUserAgent)
-	limiter := rate.NewLimiter(rate.Every(requestGap), 1)
-
-	httpClient.SetTransport(newPanTransport(httpClient.GetClient().Transport, limiter, maxInFlight))
-
-	httpClient.SetRetryCount(3)
-	httpClient.SetRetryWaitTime(1 * time.Second)
-	// Retry-After is enforced by panTransport for every request. Resty only
-	// supplies the normal retry backoff when scheduling another attempt.
-	httpClient.SetRetryMaxWaitTime(120 * time.Second)
-	httpClient.AddRetryCondition(func(r *resty.Response, err error) bool {
-		if r != nil && r.StatusCode() == http.StatusTooManyRequests {
-			return true
-		}
-		var method string
-		if r != nil && r.Request != nil {
-			method = r.Request.Method
-		}
-		if method != http.MethodGet && method != http.MethodHead {
-			return false
-		}
-		if err != nil {
-			return true
-		}
-		if r != nil {
-			status := r.StatusCode()
-			return status == http.StatusBadGateway ||
-				status == http.StatusServiceUnavailable ||
-				status == http.StatusGatewayTimeout
-		}
-		return false
-	})
+	// The transport starts the I/O timeout after shared throttling; a Client
+	// timeout here would also count Retry-After waits against the I/O budget.
+	httpClient := netx.NewRestyClient(nil, netx.RestyOptions{}).SetPreRequestHook(preserveEmptyUserAgent)
+	httpClient.SetTransport(netx.NewThrottleTransport(netx.DefaultThrottleOptions(httpClient.GetClient().Transport)))
 
 	mediaTransport := netx.NewTransport(nil)
 	mediaTransport.ResponseHeaderTimeout = requestTimeout
@@ -188,6 +58,13 @@ func (client *Client) request(request *resty.Request, method, endpoint string) (
 	}
 	if response.StatusCode() == http.StatusUnauthorized {
 		return nil, ErrUnauthorized
+	}
+	if response.StatusCode() == http.StatusTooManyRequests {
+		retryAfter := domain.ParseRetryAfter(response.Header().Get("Retry-After"), time.Now())
+		if retryAfter <= 0 {
+			retryAfter = RateLimitCooldown
+		}
+		return nil, &domain.HTTPError{Source: "115", StatusCode: response.StatusCode(), RetryAfter: retryAfter}
 	}
 	if !response.IsSuccess() {
 		return nil, &domain.HTTPError{Source: "115", StatusCode: response.StatusCode(), RetryAfter: domain.ParseRetryAfter(response.Header().Get("Retry-After"), time.Now())}
@@ -231,7 +108,11 @@ type apiResponse struct {
 
 func (response apiResponse) err() error {
 	if !response.State || response.Code != 0 {
-		return &apiError{Code: response.Code, Message: response.Message}
+		cause := &apiError{Code: response.Code, Message: response.Message}
+		if cause.Retryable() {
+			return &domain.RetryError{Cause: domain.E(domain.KindRateLimited, response.Message, cause), After: RateLimitCooldown}
+		}
+		return cause
 	}
 	return nil
 }

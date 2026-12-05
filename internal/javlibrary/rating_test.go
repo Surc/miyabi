@@ -210,9 +210,11 @@ func TestNativeRatingSwitchesProxyWithoutRestart(t *testing.T) {
 		fmt.Fprint(w, filmHTML)
 	})
 	for _, address := range []string{firstProxy.URL, secondProxy.URL, ""} {
-		if err := manager.Update(netx.ProxyConfig{Enabled: address != "", URL: address}); err != nil {
+		config, parsed, err := netx.Normalize(netx.ProxyConfig{Enabled: address != "", URL: address})
+		if err != nil {
 			t.Fatal(err)
 		}
+		manager.Apply(config, parsed)
 		if _, err := client.Rating(t.Context(), "ABP-123"); err != nil {
 			t.Fatal(err)
 		}

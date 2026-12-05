@@ -17,8 +17,6 @@ export type MovieMetadataValues = {
 }
 
 export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
-  const actors = movie.actors ?? []
-  const tags = movie.tags ?? []
   return (
     <dl className="space-y-3 text-sm">
       <EntityRow label="厂牌">
@@ -35,9 +33,9 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
           <span className="text-muted-foreground">N/A</span>
         )}
       </EntityRow>
-      {actors.length > 0 ? (
+      {movie.actors.length > 0 ? (
         <EntityRow label="演员">
-          {actors.map((actor, index) => (
+          {movie.actors.map((actor, index) => (
             <span
               key={`${actor.provider}:${actor.id || actor.name}:${index}`}
               className={cn(
@@ -59,11 +57,11 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
           <span className="text-muted-foreground">N/A</span>
         )}
       </EntityRow>
-      {tags.length > 0 ? (
+      {movie.tags.length > 0 ? (
         <div className="flex items-start gap-4">
-          <dt className="w-10 shrink-0 pt-0.5 leading-5 text-muted-foreground">标签</dt>
+          <dt className="shrink-0 text-muted-foreground">标签</dt>
           <dd className="flex min-w-0 flex-wrap gap-2">
-            {tags.map((tag, index) =>
+            {movie.tags.map((tag, index) =>
               tag.id && tag.provider === 'javdb' && movie.zone !== 'unknown' ? (
                 <MetadataLink
                   key={tag.id}
@@ -101,8 +99,8 @@ function EntityLink({ kind, entity }: { kind: EntityType; entity: MetadataEntity
 function EntityRow({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-start gap-4">
-      <dt className="w-10 shrink-0 leading-6 text-muted-foreground">{label}</dt>
-      <dd className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 leading-6">{children}</dd>
+      <dt className="shrink-0 text-muted-foreground">{label}</dt>
+      <dd className="flex min-w-0 flex-wrap gap-x-3 gap-y-1">{children}</dd>
     </div>
   )
 }

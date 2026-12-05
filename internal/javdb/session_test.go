@@ -23,11 +23,8 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 	const token = "test.app.token"
 	ctx := t.Context()
 	client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
-	state, err := client.installRoute(ctx, RouteStatus{Host: bootstrapHosts[0]})
-	if err != nil {
-		t.Fatal(err)
-	}
-	route := state.transport.(*transport)
+	route := &transport{host: apiBaseURL}
+	client.transport = route
 	var authorizations []string
 	route.client = sessionTestClient(func(request *http.Request) (*http.Response, error) {
 		var body string
@@ -45,9 +42,6 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 		case "/api/v2/search":
 			authorizations = append(authorizations, request.Header.Get("authorization"))
 			body = string(fixtureFile(t, "search.json"))
-		case "/api/v4/movies/movie-exact":
-			authorizations = append(authorizations, request.Header.Get("authorization"))
-			body = string(fixtureFile(t, "movie.json"))
 		default:
 			t.Fatalf("unexpected path %s", request.URL.Path)
 		}
@@ -66,10 +60,6 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 	if err != nil || id != "movie-exact" {
 		t.Fatalf("anonymous resolution = %q, %v", id, err)
 	}
-	detail, err := client.MovieDetail(ctx, id)
-	if err != nil || detail.Rating != 4.5 {
-		t.Fatalf("anonymous detail score = %v, %v", detail.Rating, err)
-	}
 	if err := client.sendSessionRequest(ctx, func(token string) error {
 		_, err := searchMovies(ctx, "ABP-123", domain.SearchOptions{},
 			func(ctx context.Context, path string, params url.Values, dest any) error {
@@ -79,8 +69,7 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(authorizations) != 3 || authorizations[0] != "" || authorizations[1] != "" ||
-		authorizations[2] != "Bearer "+token {
+	if len(authorizations) != 2 || authorizations[0] != "" || authorizations[1] != "Bearer "+token {
 		t.Fatalf("authorization was not scoped to the explicit request: %v", authorizations)
 	}
 }
@@ -101,7 +90,7 @@ func TestSessionRejectionStopsFurtherAuthenticatedRequests(t *testing.T) {
 			client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
 			client.SetSessionToken("test.app.token", SessionSignedIn)
 			calls := 0
-			route := &transport{host: bootstrapHosts[0], client: sessionTestClient(func(req *http.Request) (*http.Response, error) {
+			route := &transport{host: apiBaseURL, client: sessionTestClient(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if req.Header.Get("authorization") != "Bearer test.app.token" {
 					t.Fatal("explicit request omitted the token")

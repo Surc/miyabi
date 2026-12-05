@@ -109,6 +109,7 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) erro
 			media.importIncomplete = true
 			slog.WarnContext(ctx, "failed to read local NFO", "path", media.nfoPath, "error", err)
 		} else if doc, err := nfo.Decode(body); err != nil {
+			media.importIncomplete = true
 			slog.WarnContext(ctx, "failed to decode local NFO", "path", media.nfoPath, "error", err)
 		} else {
 			doc.Code = codeid.Normalize(doc.Code)
@@ -221,10 +222,16 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			return err
 		}
 		manualMovies := make(map[int]bool)
+		movieIDs := append([]int(nil), associatedIDs...)
 		for _, group := range matcher {
 			for _, record := range group {
 				manualMovies[record.ID] = record.ManualCode != ""
+				movieIDs = append(movieIDs, record.ID)
 			}
+		}
+		subtitles, err := loadLocalSubtitleIndex(ctx, tx, movieIDs)
+		if err != nil {
+			return err
 		}
 		directories := make(map[string]bool)
 		entries := make([]*ent.LocalScanEntryCreate, 0, len(batch))
@@ -262,7 +269,7 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			// read and Emby already has the directory.
 			if !media.indexed && settled[media.fileID] && existing != nil && existing.MovieID != nil {
 				for _, subPath := range media.subPaths {
-					if err := indexLocalSubtitle(ctx, tx, *existing.MovieID, subPath); err != nil {
+					if err := indexLocalSubtitle(ctx, tx, subtitles, *existing.MovieID, subPath); err != nil {
 						return err
 					}
 				}
@@ -328,7 +335,7 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 				files[media.fileID] = updated
 			}
 			for _, subPath := range media.subPaths {
-				if err := indexLocalSubtitle(ctx, tx, record.ID, subPath); err != nil {
+				if err := indexLocalSubtitle(ctx, tx, subtitles, record.ID, subPath); err != nil {
 					return err
 				}
 			}

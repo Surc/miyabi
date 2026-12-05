@@ -200,5 +200,6 @@ func VersionDirectory(stem, name string) bool {
 }
 
 func mediaNFO(stem, name string) bool {
-	return name == stem+".nfo" || (strings.HasSuffix(name, ".nfo") && VersionDirectory(stem, strings.TrimSuffix(name, ".nfo")))
+	return name == "movie.nfo" || name == stem+".nfo" ||
+		(strings.HasSuffix(name, ".nfo") && VersionDirectory(stem, strings.TrimSuffix(name, ".nfo")))
 }

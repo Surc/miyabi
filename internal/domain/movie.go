@@ -5,7 +5,7 @@ type MovieRef struct {
 	Refresh bool   `json:"refresh,omitempty"`
 	Code    string `json:"code"`
 	Zone    Zone   `json:"zone,omitempty"`
-	// JavdbID carries a known JavDB catalogue id so the JavDB magnet source can
+	// JavDBID carries a known JavDB catalogue id so the JavDB magnet source can
 	// query opportunistically; empty means "no JavDB id, skip".
 	JavDBID string `json:"javdb_id,omitempty"`
 }
@@ -101,6 +101,9 @@ type MovieDetail struct {
 	Zone          Zone             `json:"zone"`
 	ActorMovies   []MovieReference `json:"actor_movies"`
 	RelatedMovies []MovieReference `json:"related_movies"`
+	// Magnets is populated when a provider's detail page carries magnet links.
+	// It stays out of API payloads: magnets have their own endpoint and cache.
+	Magnets []Magnet `json:"-"`
 }
 
 // PreviewImage is one image returned for a movie preview gallery.
@@ -124,7 +127,7 @@ type Tag struct {
 	Provider   string `json:"provider,omitempty"`
 	ID         string `json:"id"`
 	Name       string `json:"name"`
-	NameZHT    string `json:"name_zht"`
+	NameZHT    string `json:"name_zht,omitempty"`
 	CategoryID string `json:"category_id"`
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -82,6 +83,49 @@ func TestStreamURLPrefersHighestResolutionWithoutOriginal(t *testing.T) {
 	}
 }
 
+func TestMPVTargets(t *testing.T) {
+	ctx := t.Context()
+	const base = "https://miyabi.example"
+	if video, relayURL := (&Relay{}).MPVTargets(ctx, "local-1", "", true, base, "a b&c", "UA"); video != base+"/api/play-local/local-1?token=a+b%26c" || relayURL != "" {
+		t.Fatalf("local targets = %q, %q", video, relayURL)
+	}
+
+	relay, client := relayFixture(t, "pick-101")
+	wantRelay := base + "/api/strm/play/101?token=tok"
+	video, relayURL := relay.MPVTargets(ctx, "101", "115", false, base, "tok", "UA")
+	if video != wantRelay || relayURL != wantRelay {
+		t.Fatalf("115 targets = %q, %q", video, relayURL)
+	}
+	if video, _ := relay.MPVTargets(ctx, "101", "115", false, base, "", ""); video != base+"/api/strm/play/101" {
+		t.Fatalf("untokened relay URL = %q", video)
+	}
+
+	client.downloadURL = func(context.Context, string, string, string) (string, error) {
+		return "https://cdn.example/direct.mp4", nil
+	}
+	video, relayURL = relay.MPVTargets(ctx, "101", "guangya", false, base, "tok", "UA")
+	if video != "https://cdn.example/direct.mp4" || relayURL != wantRelay {
+		t.Fatalf("guangya targets = %q, %q", video, relayURL)
+	}
+
+	client.downloadURL = func(context.Context, string, string, string) (string, error) {
+		return "", nil
+	}
+	client.playURL = func(context.Context, string, string, string) ([]pan.PlaySource, error) {
+		return nil, nil
+	}
+	video, relayURL = relay.MPVTargets(ctx, "101", "guangya", false, base, "tok", "empty-UA")
+	if video != wantRelay || relayURL != wantRelay {
+		t.Fatalf("empty direct URL fallback = %q, %q", video, relayURL)
+	}
+
+	wantMissing := base + "/api/strm/play/missing?token=tok"
+	video, relayURL = relay.MPVTargets(ctx, "missing", "guangya", false, base, "tok", "UA")
+	if video != wantMissing || relayURL != wantMissing {
+		t.Fatalf("guangya fallback = %q, %q", video, relayURL)
+	}
+}
+
 func TestProbeSendsHEADToTheCDN(t *testing.T) {
 	relay, client := relayFixture(t, "pick-101")
 	client.openMedia = func(_ context.Context, method, address string, headers http.Header) (*http.Response, error) {
@@ -91,13 +135,25 @@ func TestProbeSendsHEADToTheCDN(t *testing.T) {
 		header := http.Header{"Content-Type": {"video/mp4"}}
 		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
 	}
-	response, err := relay.Probe(t.Context(), "https://cdn.example/video.mp4", http.Header{"Range": {"bytes=0-1"}})
+	response, err := relay.Probe(t.Context(), "101", "https://cdn.example/video.mp4", http.Header{"Range": {"bytes=0-1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "video/mp4" {
 		t.Fatalf("unexpected probe response: %+v", response)
+	}
+}
+
+func TestProbeRequiresIndexedFile(t *testing.T) {
+	relay, client := relayFixture(t, "pick-101")
+	client.openMedia = func(context.Context, string, string, http.Header) (*http.Response, error) {
+		t.Fatal("probed without an indexed file")
+		return nil, nil
+	}
+	_, err := relay.Probe(t.Context(), "missing", "https://cdn.example/video.mp4", http.Header{})
+	if !domain.IsKind(err, domain.KindNotFound) {
+		t.Fatalf("probe missing file = %v, want NotFound", err)
 	}
 }
 
@@ -144,7 +200,7 @@ func TestStreamURLAndProbeConsistentUserAgent(t *testing.T) {
 		t.Fatalf("StreamURL with empty UA must preserve %q, got %q", "", capturedDownloadUA)
 	}
 
-	resp, err := relay.Probe(t.Context(), url, http.Header{})
+	resp, err := relay.Probe(t.Context(), "101", url, http.Header{})
 	if err != nil {
 		t.Fatalf("Probe failed: %v", err)
 	}

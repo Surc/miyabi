@@ -1,12 +1,11 @@
 import { useScrollFade } from '@animate-ui/react/primitives/effects/scroll-fade'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { HlsJsVideo } from '@videojs/react/media/hlsjs-video'
 import { I18nProvider } from '@videojs/react/i18n'
 import { usePlayer, Video, VideoPlayer } from '@videojs/react/video'
-import { CalendarIcon, ClockIcon, StarIcon, type LucideIcon } from 'lucide-react'
 import {
-  useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -14,18 +13,17 @@ import {
   type RefObject
 } from 'react'
 
-import { actorKeys } from '@/api/actors'
-import { libraryKeys, useLibraryMovie } from '@/api/library'
-import type { LibraryMovieDetail } from '@/api/library'
-import { historyKeys } from '@/api/history'
-import { savePlaybackProgress, usePlayQualities, useStartMoviePlayback } from '@/api/play'
-import type { PlaybackResume } from '@/api/play'
+import { useLibraryMovie } from '@/api/library'
+import { refreshCardBadges } from '@/api/history'
+import { savePlaybackProgress, usePlayQualities } from '@/api/play'
+import type { Playback, PlaybackResume } from '@/api/play'
 import { useMovieSubtitles } from '@/api/subtitles'
 import { InlineError } from '@/components/error-state'
-import { StatList } from '@/components/stat-list'
+import { LibraryMovieBadges } from '@/components/movie/movie-badges'
+import { MovieStats } from '@/components/movie/movie-stats'
 import { Badge } from '@/components/ui/badge'
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Spinner } from '@/components/ui/spinner'
 import { VideoSkin } from '@/components/videojs/video/skin'
 import { PlayerSubtitles, subtitleOffsetOptions } from '@/features/library/player-subtitles'
 
@@ -41,43 +39,16 @@ type PlayerControls = {
 // A playhead snapshot to re-apply after the media element remounts on a switch.
 type PendingSeek = { time: number; rate: number; paused: boolean }
 
-export function LibraryPlayerDialog({
+export function LibraryPlayerBody({
   movieId,
-  onClose
-}: {
-  movieId: number
-  onClose: () => void
-}) {
-  const [open, setOpen] = useState(true)
-  const surfaceRef = useRef<HTMLDivElement>(null)
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      disablePointerDismissal
-      onOpenChangeComplete={next => {
-        if (!next) onClose()
-      }}
-    >
-      <DialogContent
-        initialFocus={() => surfaceRef.current}
-        className="flex h-[min(54rem,calc(100dvh-2rem))] w-[calc(100%-2rem)] max-w-[96rem] flex-col gap-0 overflow-hidden p-0 sm:max-w-[96rem] lg:flex-row"
-      >
-        <LibraryPlayer movieId={movieId} surfaceRef={surfaceRef} />
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function LibraryPlayer({
-  movieId,
-  surfaceRef
+  surfaceRef,
+  playback
 }: {
   movieId: number
   surfaceRef: RefObject<HTMLDivElement | null>
+  playback: UseQueryResult<Playback>
 }) {
   const detail = useLibraryMovie(movieId)
-  const playback = useStartMoviePlayback(movieId)
   const asideRef = useRef<HTMLElement>(null)
   useScrollFade(asideRef)
   const [qualitiesRequested, setQualitiesRequested] = useState(false)
@@ -181,7 +152,6 @@ function LibraryPlayer({
 
   return (
     <>
-      <DialogTitle className="sr-only">{title}</DialogTitle>
       <div
         ref={surfaceRef}
         tabIndex={-1}
@@ -252,7 +222,10 @@ function LibraryPlayer({
             播放地址加载失败
           </InlineError>
         ) : (
-          <div className="text-sm text-white/70">正在加载播放地址</div>
+          <div className="flex items-center gap-2 text-sm text-white/70">
+            <Spinner />
+            正在加载播放地址
+          </div>
         )}
       </div>
       <aside
@@ -302,8 +275,15 @@ function PlaybackSync({
   // fresh load. A carry-over seek waits for this so it never runs against the
   // previous source's still-valid duration.
   const resetForSource = useRef<string | null>(null)
-  const qualityRef = useRef(quality)
-  const subtitleRef = useRef({ subtitle, subtitleOffset })
+  // The media element is detached before this component's cleanup runs, which
+  // resets the player store to its initial zero state. Keep the last valid
+  // snapshot in a ref, without subscribing React to currentTime, so the final
+  // save still has a position.
+  const lastProgress = useRef<{
+    currentTime: number
+    duration: number
+    playbackRate: number
+  } | null>(null)
 
   // Expose the live player so the parent can snapshot the playhead before it
   // swaps rendition (the media element remounts and would otherwise reset to 0).
@@ -315,33 +295,48 @@ function PlaybackSync({
   }, [player, playerRef])
 
   useEffect(() => {
-    qualityRef.current = quality
-  }, [quality])
-
-  useEffect(() => {
-    subtitleRef.current = { subtitle, subtitleOffset }
-  }, [subtitle, subtitleOffset])
-
-  // Single source of truth for persisting progress and settings; reads the
-  // current player state and quality at call time. Stable identity so the
-  // heartbeat is not rebuilt on every quality change.
-  const saveProgress = useCallback(() => {
-    if (!fileID) return
-    try {
+    if (fileID) lastProgress.current = null
+    const sync = () => {
       const { currentTime, duration, playbackRate } = player.state
       if (!(currentTime > 0) || !(duration > 0)) return
-      const q = qualityRef.current
-      const { subtitle, subtitleOffset } = subtitleRef.current
-      void savePlaybackProgress(movieId, fileID, currentTime, duration, {
-        rate: playbackRate,
-        ...(q ? { quality: q } : {}),
-        ...(subtitle ? { subtitle } : {}),
-        ...(subtitleOffset !== undefined ? { subtitle_offset: subtitleOffset } : {})
-      }).catch(() => {})
+      lastProgress.current = { currentTime, duration, playbackRate }
+    }
+    sync()
+    return player.subscribe(sync)
+  }, [fileID, player])
+
+  // Single source of truth for persisting progress and settings. As an effect
+  // event it reads the current player state, quality and subtitle at call time
+  // while keeping a stable identity for the heartbeat.
+  const saveProgress = useEffectEvent(async (targetFileID = fileID, targetMovieID = movieId) => {
+    if (!targetFileID) return
+    try {
+      const live = player.state
+      const snapshot =
+        live.duration > 0
+          ? {
+              currentTime: live.currentTime,
+              duration: live.duration,
+              playbackRate: live.playbackRate
+            }
+          : lastProgress.current
+      if (!snapshot || !(snapshot.currentTime > 0) || !(snapshot.duration > 0)) return
+      await savePlaybackProgress(
+        targetMovieID,
+        targetFileID,
+        snapshot.currentTime,
+        snapshot.duration,
+        {
+          rate: snapshot.playbackRate,
+          ...(quality ? { quality } : {}),
+          ...(subtitle ? { subtitle } : {}),
+          ...(subtitleOffset !== undefined ? { subtitle_offset: subtitleOffset } : {})
+        }
+      )
     } catch {
       // The player can be torn down before this cleanup runs.
     }
-  }, [player, movieId, fileID])
+  })
 
   // Restore the saved position and speed once the media is ready.
   useEffect(() => {
@@ -387,30 +382,26 @@ function PlaybackSync({
 
   // Persist speed, quality and subtitle changes promptly; the heartbeat also carries them.
   useEffect(() => {
-    saveProgress()
-  }, [playbackRate, quality, subtitle, subtitleOffset, saveProgress])
+    void saveProgress()
+  }, [playbackRate, quality, subtitle, subtitleOffset])
 
   useEffect(() => {
     if (!fileID) return
     const timer = setInterval(() => {
-      if (!player.state.paused) saveProgress()
+      if (!player.state.paused) void saveProgress(fileID, movieId)
     }, 5000)
     return () => {
       clearInterval(timer)
-      saveProgress()
-      void queryClient.invalidateQueries({ queryKey: historyKeys.all })
-      void queryClient.invalidateQueries({ queryKey: actorKeys.details })
-      // The finished badge on library cards is derived from saved progress.
-      for (const queryKey of libraryKeys.cards) {
-        void queryClient.invalidateQueries({ queryKey })
-      }
+      // Refresh only after the progress POST settles; otherwise an active
+      // ContinueWatching query can refetch before the server sees the write.
+      void saveProgress(fileID, movieId).finally(() => void refreshCardBadges(queryClient))
     }
-  }, [fileID, player, saveProgress, queryClient])
+  }, [fileID, movieId, player, queryClient])
 
   useEffect(() => {
     if (!paused) return
-    saveProgress()
-  }, [paused, saveProgress])
+    void saveProgress()
+  }, [paused])
 
   return null
 }
@@ -440,11 +431,7 @@ function MovieInfo({ movieId }: { movieId: number }) {
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge variant="frosted">{movie.code}</Badge>
-          {movie.source === '115' || movie.source === 'guangya' ? (
-            <Badge variant="frosted">{movie.source === 'guangya' ? '光鸭' : '115'}</Badge>
-          ) : null}
-          {movie.has_subtitle ? <Badge variant="frosted">中文</Badge> : null}
-          {movie.has_uncensored || movie.has_cracked ? <Badge variant="frosted">无码</Badge> : null}
+          <LibraryMovieBadges movie={movie} />
         </div>
         <h2 className="text-xl leading-snug font-bold">{movie.title || movie.code}</h2>
         {movie.origin_title && movie.origin_title !== movie.title ? (
@@ -524,28 +511,6 @@ function MovieInfoSkeleton() {
       </div>
     </div>
   )
-}
-
-function MovieStats({ movie }: { movie: LibraryMovieDetail }) {
-  const stats: Array<{ label: string; value: string; icon: LucideIcon }> = []
-  if (movie.release_date) {
-    stats.push({ label: '发行日期', value: movie.release_date, icon: CalendarIcon })
-  }
-  if (movie.duration > 0) {
-    stats.push({ label: '片长', value: `${movie.duration} 分钟`, icon: ClockIcon })
-  }
-  stats.push({
-    label: '评分',
-    value:
-      movie.rating > 0
-        ? movie.rating_max
-          ? `${movie.rating.toFixed(1)} / ${movie.rating_max}`
-          : movie.rating.toFixed(1)
-        : '暂无评分',
-    icon: StarIcon
-  })
-
-  return <StatList stats={stats} />
 }
 
 function InfoRow({ label, children }: { label: string; children: ReactNode }) {

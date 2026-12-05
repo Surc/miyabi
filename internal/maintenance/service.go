@@ -31,6 +31,15 @@ const retainedTTL = 30 * time.Minute
 // reads every cached file, and ClearCache always recomputes the counts.
 const statsTTL = 30 * time.Second
 
+// taskPruneBatchSize caps each delete so a large first prune does not hold the
+// single SQLite writer for long.
+const taskPruneBatchSize = 500
+
+// artworkReferenceBatchSize caps each artwork reference query. References are
+// accumulated into one retained set, so paging bounds the peak row slice, not
+// the set itself.
+const artworkReferenceBatchSize = 500
+
 type Info struct {
 	DataDirectory     string                `json:"data_directory"`
 	DatabaseSizeBytes int64                 `json:"database_size_bytes"`
@@ -131,6 +140,51 @@ func (service *Service) logFile() (string, os.FileInfo, error) {
 		return path, nil, errors.New("runtime log path is not a regular file")
 	}
 	return path, info, nil
+}
+
+// PruneTasks deletes finished scrape tasks last updated before cutoff in small
+// batches, so a large first prune does not hold the single SQLite writer for
+// long. Scan tasks are kept: offline downloads and task grouping reference
+// them for as long as their records live, and a failed scan also carries the
+// pending export cleanup. A task retried while a batch is being selected is
+// kept because the delete repeats the status and cutoff checks.
+func (service *Service) PruneTasks(ctx context.Context, cutoff time.Time) (int, error) {
+	removed := 0
+	for {
+		ids, err := service.db.Task.Query().
+			Where(
+				task.TypeEQ(tasks.KindScrape.String()),
+				task.StatusIn(task.StatusDone, task.StatusFailed),
+				task.UpdatedAtLT(cutoff),
+			).
+			Order(ent.Asc(task.FieldID)).
+			Limit(taskPruneBatchSize).
+			IDs(ctx)
+		if err != nil {
+			return removed, fmt.Errorf("query finished tasks to prune: %w", err)
+		}
+		if len(ids) == 0 {
+			return removed, nil
+		}
+		deleted, err := service.db.Task.Delete().
+			Where(
+				task.IDIn(ids...),
+				task.TypeEQ(tasks.KindScrape.String()),
+				task.StatusIn(task.StatusDone, task.StatusFailed),
+				task.UpdatedAtLT(cutoff),
+			).
+			Exec(ctx)
+		if err != nil {
+			return removed, fmt.Errorf("prune finished tasks: %w", err)
+		}
+		removed += deleted
+		if len(ids) < taskPruneBatchSize {
+			return removed, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+	}
 }
 
 // ArtworkLocker excludes pruning while new images gain durable references.
@@ -288,39 +342,65 @@ func (service *Service) retainedArtwork(ctx context.Context) (map[string]bool, e
 	// Read unfinished tasks before movies: cover completion publishes movie
 	// references before marking its task done. This order cannot miss both sides
 	// of that handoff, even when completion happens between the two queries.
-	var pending []mediaimage.Artwork
-	err := service.db.Task.Query().Where(
-		task.TypeEQ(tasks.KindScrape.String()), task.StatusNEQ(task.StatusDone),
-		func(selector *sql.Selector) {
-			selector.Select(
-				"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "poster")+", '') AS poster",
-				"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "fanart")+", '') AS fanart",
-				"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "thumbnail")+", '') AS thumbnail",
-			)
-		},
-	).Select(task.FieldID).Scan(ctx, &pending)
-	if err != nil {
-		return nil, fmt.Errorf("read pending artwork references: %w", err)
+	// Every task page is read before the first movie page for the same reason.
+	type pendingArtwork struct {
+		ID        int
+		Poster    string
+		Fanart    string
+		Thumbnail string
 	}
 	retained := make(map[string]bool)
-	for _, artwork := range pending {
-		retained[artwork.Poster] = true
-		retained[artwork.Fanart] = true
-		retained[artwork.Thumbnail] = true
+	for lastID := 0; ; {
+		var pending []pendingArtwork
+		err := service.db.Task.Query().Where(
+			task.TypeEQ(tasks.KindScrape.String()), task.StatusNEQ(task.StatusDone),
+			task.IDGT(lastID),
+			func(selector *sql.Selector) {
+				selector.Select(
+					task.FieldID,
+					"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "poster")+", '') AS poster",
+					"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "fanart")+", '') AS fanart",
+					"coalesce("+tasks.JSONExtract(task.FieldPayload, "artwork", "thumbnail")+", '') AS thumbnail",
+				)
+			},
+		).Order(ent.Asc(task.FieldID)).Limit(artworkReferenceBatchSize).
+			Select(task.FieldID).Scan(ctx, &pending)
+		if err != nil {
+			return nil, fmt.Errorf("read pending artwork references: %w", err)
+		}
+		for _, artwork := range pending {
+			retained[artwork.Poster] = true
+			retained[artwork.Fanart] = true
+			retained[artwork.Thumbnail] = true
+		}
+		if len(pending) < artworkReferenceBatchSize {
+			break
+		}
+		lastID = pending[len(pending)-1].ID
 	}
 	// Include every account and directory, including films temporarily without
 	// indexed files. Switching the active library must not make their covers disposable.
-	records, err := service.db.Movie.Query().
-		Select(movie.FieldID, movie.FieldCover, movie.FieldPoster, movie.FieldFanarts).All(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("read artwork references: %w", err)
-	}
-	for _, record := range records {
-		retained[domain.ValueOrZero(record.Cover)] = true
-		retained[domain.ValueOrZero(record.Poster)] = true
-		for _, fanart := range record.Fanarts {
-			retained[fanart] = true
+	for lastID := 0; ; {
+		records, err := service.db.Movie.Query().
+			Where(movie.IDGT(lastID)).
+			Order(ent.Asc(movie.FieldID)).
+			Limit(artworkReferenceBatchSize).
+			Select(movie.FieldID, movie.FieldCover, movie.FieldPoster, movie.FieldFanarts).
+			All(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read artwork references: %w", err)
 		}
+		for _, record := range records {
+			retained[domain.ValueOrZero(record.Cover)] = true
+			retained[domain.ValueOrZero(record.Poster)] = true
+			for _, fanart := range record.Fanarts {
+				retained[fanart] = true
+			}
+		}
+		if len(records) < artworkReferenceBatchSize {
+			break
+		}
+		lastID = records[len(records)-1].ID
 	}
 	return retained, nil
 }
