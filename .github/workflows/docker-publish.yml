@@ -1,4 +1,4 @@
-name: Publish Miyabi image
+name: Publish Miyabi release
 
 on:
   workflow_dispatch:
@@ -101,119 +101,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
           RELEASE_BODY: ${{ needs.changelog.outputs.release_body }}
-
-  # 仅用于按架构预热 buildx/GHA 缓存，不推送任何镜像，
-  # 因此不会在 registry 里留下 build-<run_id>-<arch> 这类中间 tag。
-  build:
-    name: Warm cache (${{ matrix.suffix }})
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-            suffix: amd64
-    runs-on: ${{ matrix.runner }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Warm cache [${{ matrix.platform }}]
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          push: false
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            REVISION=${{ github.sha }}
-          cache-from: type=gha,scope=miyabi-${{ matrix.suffix }}
-          cache-to: type=gha,scope=miyabi-${{ matrix.suffix }},mode=max
-          provenance: false
-          sbom: false
-
-  # J4125 使用 linux/amd64，复用上面预热好的缓存，
-  # registry 中只会出现最终的正式 tag。
-  publish:
-    name: Build and push amd64 image
-    needs: [version, build, create-draft-release, native-package]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # GHCR names must be lowercase; derive the namespace so forks publish to
-      # their own registry while the upstream repository keeps the same address.
-      - name: Resolve image name
-        shell: bash
-        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=v${{ needs.version.outputs.version }}
-            type=semver,pattern={{raw}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest
-
-      - name: Build and push (amd64)
-        id: push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            REVISION=${{ github.sha }}
-          cache-from: type=gha,scope=miyabi-amd64
-          provenance: false
-          sbom: false
-
-      - name: Build and push MDCz bridge (amd64)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: extensions/mdcz-bridge/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}-mdcz:v${{ needs.version.outputs.version }}
-            ${{ env.IMAGE_NAME }}-mdcz:latest
-          labels: |
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=miyabi-mdcz-amd64
-          cache-to: type=gha,scope=miyabi-mdcz-amd64,mode=max
-          provenance: false
-          sbom: false
 
   native-package:
     name: Build native amd64 FPK preview
@@ -344,7 +231,7 @@ jobs:
 
   publish-release:
     name: Publish release
-    needs: [version, create-draft-release, publish, native-package, release-assets]
+    needs: [version, create-draft-release, native-package, release-assets]
     runs-on: ubuntu-latest
     permissions:
       contents: write
