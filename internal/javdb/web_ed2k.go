@@ -3,6 +3,7 @@ package javdb
 import (
 	"context"
 	"errors"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"net/url"
 	"strings"
 	"time"
@@ -32,30 +33,30 @@ func parseWebED2K(body []byte, movieID string) ([]domain.ED2KResource, error) {
 		return nil, err
 	}
 	find := func(node *html.Node, tag atom.Atom, class string) *html.Node {
-		return htmlFind(node, func(n *html.Node) bool {
-			return n.DataAtom == tag && (class == "" || htmlHasClass(n, class))
+		return htmlx.Find(node, func(n *html.Node) bool {
+			return n.DataAtom == tag && (class == "" || htmlx.HasClass(n, class))
 		})
 	}
 	list := find(document, atom.Div, "magnet-links")
-	if list == nil || htmlAttr(list, "id") != "magnets-content" {
+	if list == nil || htmlx.Attr(list, "id") != "magnets-content" {
 		return nil, errors.New("JavDB web page did not contain the film resource list")
 	}
 
 	resources := []domain.ED2KResource{}
 	for row := range list.ChildNodes() {
-		if row.DataAtom != atom.Div || !htmlHasClass(row, "item") {
+		if row.DataAtom != atom.Div || !htmlx.HasClass(row, "item") {
 			continue
 		}
 		link := find(find(row, atom.Div, "magnet-name"), atom.A, "")
-		resource, ok := domain.ParseED2K(strings.TrimSpace(htmlAttr(link, "href")))
+		resource, ok := domain.ParseED2K(strings.TrimSpace(htmlx.Attr(link, "href")))
 		if !ok {
 			continue
 		}
 		resource.Source = domain.ED2KSourceJavDB
-		resource.CreatedAt = htmlText(find(row, atom.Span, "time"))
+		resource.CreatedAt = htmlx.Text(find(row, atom.Span, "time"))
 		if tags := find(row, atom.Div, "tags"); tags != nil {
 			for badge := range tags.ChildNodes() {
-				switch htmlText(badge) {
+				switch htmlx.Text(badge) {
 				case "高清":
 					resource.Tags = append(resource.Tags, domain.MagnetTagHD)
 				case "字幕":

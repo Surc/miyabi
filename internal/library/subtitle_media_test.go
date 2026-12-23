@@ -1,6 +1,8 @@
 package library
 
 import (
+	"context"
+	"github.com/ppxb/miyabi/internal/domain"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,6 +33,7 @@ func TestSubtitleVideosMatchMountedSTRMsByFileID(t *testing.T) {
 		lib.database.File.Create().SetFileID(file.ID).SetName(file.Name).SetSize(1).
 			SetAccountID(payload.Source.AccountID).SetRootID(root).SetMovieID(film.ID).SaveX(ctx)
 	}
+	files[0].ID = domain.FileReference(payload.Source.AccountID, files[0].ID)
 	if _, err := export.WriteMedia(cfg, code, nfo.Movie{Code: code}, files, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -57,6 +60,41 @@ func TestSubtitleVideosMatchMountedSTRMsByFileID(t *testing.T) {
 		}
 		if len(video.Tracks) != wantTracks {
 			t.Fatalf("incorrect subtitle assignment: %+v", video)
+		}
+	}
+}
+
+func TestSubtitlesFollowSelectedLocalSource(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	ctx := t.Context()
+	film := lib.database.Movie.Create().SetCode("ABP-123").SaveX(ctx)
+	var targets []domain.LocalScanTarget
+	for _, id := range []string{"a", "b"} {
+		root, err := canonicalDirectory(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets = append(targets, domain.LocalScanTarget{Path: root})
+		name := "ABP-123.mp4"
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if id == "a" {
+			if err := os.WriteFile(filepath.Join(root, "ABP-123.zh-CN.srt"), []byte("text"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lib.database.File.Create().SetFileID(id).SetAccountID(domain.LocalAccountID).SetRootID(root).SetMovieID(film.ID).SetName(name).SetSize(4).SetPath(path).ExecX(ctx)
+	}
+	lib.localSources = func(context.Context) ([]domain.LocalScanTarget, error) { return targets, nil }
+	videos, err := lib.MovieSubtitles(ctx, film.ID)
+	if err != nil || len(videos) != 2 {
+		t.Fatalf("local videos: %+v %v", videos, err)
+	}
+	for _, v := range videos {
+		if (len(v.Tracks) == 1) != (v.rootDir == targets[0].Path) {
+			t.Fatalf("track escaped its source: %+v", v)
 		}
 	}
 }

@@ -99,7 +99,7 @@ function setDirty(tree: ReactNode, dirty: boolean) {
 test('managed connection fields are read-only, the secret is never displayed, and native controls remain available', () => {
   const html = renderToStaticMarkup(<MDCzSection />)
   expect(html).toMatch(/type="url"[^>]*readOnly=""/i)
-  expect(html).toMatch(/type="password"[^>]*disabled=""/)
+  expect(html).toMatch(/<input(?=[^>]*type="password")(?=[^>]*disabled="")/)
   expect(html).toContain('连接地址和密钥由安装配置维护')
   expect(html).toContain('Miyabi 原版')
   expect(html).not.toContain('api_key')
@@ -113,7 +113,7 @@ test('legacy external connections remain editable', () => {
   expect(html).toContain('桥接服务地址')
   expect(html).toContain('访问密钥')
   expect(html).not.toMatch(/readOnly=""/i)
-  expect(html).not.toMatch(/type="password"[^>]*disabled=""/)
+  expect(html).not.toMatch(/<input(?=[^>]*type="password")(?=[^>]*disabled="")/)
 })
 
 test('bundled WebUI has a settings entry before enhanced scraping is enabled', () => {

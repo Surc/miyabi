@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ppxb/miyabi/internal/atomicfile"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 )
@@ -673,7 +674,7 @@ func syncDirectory(path string) error {
 		return err
 	}
 	defer f.Close()
-	return f.Sync()
+	return atomicfile.Sync(f)
 }
 func durableWrite(path string, body []byte, mode fs.FileMode) (resultErr error) {
 	if err := safeMkdir(filepath.Dir(path), 0755); err != nil {

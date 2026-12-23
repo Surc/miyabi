@@ -13,14 +13,15 @@ import (
 
 // ScrapeJob describes one movie metadata job about to be enqueued.
 type ScrapeJob struct {
-	JavDBID         string
-	SelectedJavDBID string
 	MovieID         int
 	Code            string
 	ManualCode      string
 	Rebuild         bool
 	Source          domain.LibrarySource
 	ScanTaskID      int
+	OfflineTaskID   int
+	JavDBID         string
+	SelectedJavDBID string
 }
 
 // ActiveScrape is one queued or running scrape task that can still take work.
@@ -134,7 +135,7 @@ func PlanScrapes(ctx context.Context, tx *ent.Tx, jobs []ScrapeJob, policy Scrap
 			continue
 		}
 		reusable := policy.Reuse ||
-			(policy.ReuseSameSourceRebuild && job.Rebuild && item.Rebuild && item.Source == job.Source && item.SelectedJavDBID == job.SelectedJavDBID)
+			(policy.ReuseSameSourceRebuild && job.Rebuild && item.Rebuild && sameMount(item.Source, job.Source) && item.SelectedJavDBID == job.SelectedJavDBID)
 		if !reusable {
 			return ScrapePlan{}, domain.E(domain.KindConflict, "该影片正在处理中，请完成后再操作", nil)
 		}
@@ -148,7 +149,8 @@ func PlanScrapes(ctx context.Context, tx *ent.Tx, jobs []ScrapeJob, policy Scrap
 func NewScrapeTask(tx *ent.Tx, job ScrapeJob) (*ent.TaskCreate, error) {
 	input := scrape.MetadataPayload{
 		Rebuild: job.Rebuild, Source: job.Source, ScanTaskID: job.ScanTaskID,
-		MovieID: job.MovieID, Code: job.Code, ManualCode: job.ManualCode,
+		OfflineTaskID: job.OfflineTaskID,
+		MovieID:       job.MovieID, Code: job.Code, ManualCode: job.ManualCode,
 		JavDBID: job.JavDBID, SelectedJavDBID: job.SelectedJavDBID,
 	}
 	encoded, err := tasks.EncodePayload(input)

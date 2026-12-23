@@ -219,6 +219,20 @@ func (_u *FileUpdate) SetNillableScanID(v *string) *FileUpdate {
 	return _u
 }
 
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (_u *FileUpdate) SetSidecarSignature(v string) *FileUpdate {
+	_u.mutation.SetSidecarSignature(v)
+	return _u
+}
+
+// SetNillableSidecarSignature sets the "sidecar_signature" field if the given value is not nil.
+func (_u *FileUpdate) SetNillableSidecarSignature(v *string) *FileUpdate {
+	if v != nil {
+		_u.SetSidecarSignature(*v)
+	}
+	return _u
+}
+
 // SetDownloadLinks sets the "download_links" field.
 func (_u *FileUpdate) SetDownloadLinks(v []domain.DownloadLink) *FileUpdate {
 	_u.mutation.SetDownloadLinks(v)
@@ -385,6 +399,9 @@ func (_u *FileUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.ScanID(); ok {
 		_spec.SetField(file.FieldScanID, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.SidecarSignature(); ok {
+		_spec.SetField(file.FieldSidecarSignature, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.DownloadLinks(); ok {
 		_spec.SetField(file.FieldDownloadLinks, field.TypeJSON, value)
@@ -634,6 +651,20 @@ func (_u *FileUpdateOne) SetNillableScanID(v *string) *FileUpdateOne {
 	return _u
 }
 
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (_u *FileUpdateOne) SetSidecarSignature(v string) *FileUpdateOne {
+	_u.mutation.SetSidecarSignature(v)
+	return _u
+}
+
+// SetNillableSidecarSignature sets the "sidecar_signature" field if the given value is not nil.
+func (_u *FileUpdateOne) SetNillableSidecarSignature(v *string) *FileUpdateOne {
+	if v != nil {
+		_u.SetSidecarSignature(*v)
+	}
+	return _u
+}
+
 // SetDownloadLinks sets the "download_links" field.
 func (_u *FileUpdateOne) SetDownloadLinks(v []domain.DownloadLink) *FileUpdateOne {
 	_u.mutation.SetDownloadLinks(v)
@@ -830,6 +861,9 @@ func (_u *FileUpdateOne) sqlSave(ctx context.Context) (_node *File, err error) {
 	}
 	if value, ok := _u.mutation.ScanID(); ok {
 		_spec.SetField(file.FieldScanID, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.SidecarSignature(); ok {
+		_spec.SetField(file.FieldSidecarSignature, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.DownloadLinks(); ok {
 		_spec.SetField(file.FieldDownloadLinks, field.TypeJSON, value)

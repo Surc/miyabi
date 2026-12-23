@@ -9,17 +9,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
-type wireTagsData struct {
-	Tags []wireTagCategory `json:"tags"`
-}
-
-type wireTagCategory struct {
-	ID   string    `json:"category_id"`
-	Name string    `json:"category"`
-	Tags []wireTag `json:"tags"`
-}
-
-// Tags fetches the Traditional Chinese taxonomy.
+// Tags fetches the Traditional Chinese category taxonomy.
 func (c *Client) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCategory, error) {
 	code, ok := zoneCodes[zone]
 	if !ok {
@@ -27,7 +17,7 @@ func (c *Client) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCatego
 	}
 
 	var data wireTagsData
-	if err := c.getJSON(
+	if err := c.getJSONWithAuth(
 		ctx,
 		"/api/v2/tags",
 		url.Values{"type": {strconv.Itoa(code)}},
@@ -39,11 +29,11 @@ func (c *Client) Tags(ctx context.Context, zone domain.Zone) ([]domain.TagCatego
 	for categoryIndex, category := range data.Tags {
 		result := domain.TagCategory{
 			ID:   category.ID,
-			Name: category.Name,
+			Name: tagCategoryDisplayName(category),
 			Tags: make([]domain.TagOption, len(category.Tags)),
 		}
 		for tagIndex, tag := range category.Tags {
-			result.Tags[tagIndex] = domain.TagOption{ID: tag.ID, Name: tag.Name}
+			result.Tags[tagIndex] = domain.TagOption{ID: tag.ID, Name: tagDisplayName(tag)}
 		}
 		categories[categoryIndex] = result
 	}

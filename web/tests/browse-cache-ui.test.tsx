@@ -192,11 +192,11 @@ test.each([
       )
       const nav = html.match(/<nav\b[^>]*data-slot="pagination"[\s\S]*?<\/nav>/)?.[0] ?? ''
       expect(
-        [...nav.matchAll(/data-slot="pagination-link"[^>]*>(\d+)<\/a>/g)].map(match =>
+        [...nav.matchAll(/data-slot="pagination-link"[^>]*>(\d+)<\/button>/g)].map(match =>
           Number(match[1])
         )
       ).toEqual(pages)
-      expect(nav).toMatch(new RegExp(`aria-current="page"[^>]*>${page}</a>`))
+      expect(nav).toMatch(new RegExp(`aria-current="page"[^>]*>${page}</button>`))
       const nextButton = nav
         .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
         ?.find(button => button.includes('下一页'))

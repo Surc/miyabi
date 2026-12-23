@@ -12,7 +12,7 @@ beforeEach(() => {
 
 function observeLogin(id = 'fixture') {
   const client = new QueryClient()
-  const observer = new QueryObserver(client, loginStatusOptions('pan', id))
+  const observer = new QueryObserver(client, loginStatusOptions('115', id))
   const seen: ReturnType<typeof observer.getCurrentResult>[] = []
   const stop = observer.subscribe(result => seen.push(result))
   onTestFinished(() => {
@@ -76,7 +76,7 @@ test('waiting polls advance to scanned and authorized using the real endpoint', 
   const { observer } = observeLogin('qr/id')
   await vi.advanceTimersByTimeAsync(0)
   assert.equal(observer.getCurrentResult().data?.state, 'waiting')
-  assert.equal(fetch.mock.calls[0]![0], '/api/pan/login/qr%2Fid')
+  assert.equal(fetch.mock.calls[0]![0], '/api/pan/115/login/qr%2Fid')
   await vi.advanceTimersByTimeAsync(1500)
   assert.equal(observer.getCurrentResult().data?.state, 'scanned')
   await vi.advanceTimersByTimeAsync(1500)
@@ -101,7 +101,7 @@ test('rate-limited verification waits and resumes on the same login session', as
   await vi.advanceTimersByTimeAsync(1)
   assert.equal(observer.getCurrentResult().data?.account_id, '100')
   assert.equal(fetch.mock.calls.length, 3)
-  assert.ok(fetch.mock.calls.every(([url]) => url === '/api/pan/login/confirmed'))
+  assert.ok(fetch.mock.calls.every(([url]) => url === '/api/pan/115/login/confirmed'))
   await vi.advanceTimersByTimeAsync(60_000)
   assert.equal(fetch.mock.calls.length, 3)
 })

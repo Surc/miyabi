@@ -42,6 +42,8 @@ const (
 	FieldPath = "path"
 	// FieldScanID holds the string denoting the scan_id field in the database.
 	FieldScanID = "scan_id"
+	// FieldSidecarSignature holds the string denoting the sidecar_signature field in the database.
+	FieldSidecarSignature = "sidecar_signature"
 	// FieldDownloadLinks holds the string denoting the download_links field in the database.
 	FieldDownloadLinks = "download_links"
 	// FieldMovieID holds the string denoting the movie_id field in the database.
@@ -76,6 +78,7 @@ var Columns = []string{
 	FieldUploadTime,
 	FieldPath,
 	FieldScanID,
+	FieldSidecarSignature,
 	FieldDownloadLinks,
 	FieldMovieID,
 }
@@ -121,6 +124,8 @@ var (
 	DefaultPath string
 	// DefaultScanID holds the default value on creation for the "scan_id" field.
 	DefaultScanID string
+	// DefaultSidecarSignature holds the default value on creation for the "sidecar_signature" field.
+	DefaultSidecarSignature string
 )
 
 // OrderOption defines the ordering options for the File queries.
@@ -199,6 +204,11 @@ func ByPath(opts ...sql.OrderTermOption) OrderOption {
 // ByScanID orders the results by the scan_id field.
 func ByScanID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldScanID, opts...).ToFunc()
+}
+
+// BySidecarSignature orders the results by the sidecar_signature field.
+func BySidecarSignature(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSidecarSignature, opts...).ToFunc()
 }
 
 // ByMovieID orders the results by the movie_id field.

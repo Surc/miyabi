@@ -57,9 +57,6 @@ func (client *panStub) BeginLogin(ctx context.Context) (*pan.Login, error) {
 	if client.beginLogin != nil {
 		return client.beginLogin(ctx)
 	}
-	if client.Client != nil {
-		return client.Client.BeginLogin(ctx)
-	}
 	return &pan.Login{QRCode: []byte("fixture")}, nil
 }
 
@@ -67,18 +64,12 @@ func (client *panStub) LoginStatus(ctx context.Context, login *pan.Login) (pan.L
 	if client.loginStatus != nil {
 		return client.loginStatus(ctx, login)
 	}
-	if client.Client != nil {
-		return client.Client.LoginStatus(ctx, login)
-	}
 	return pan.LoginAuthorized, nil
 }
 
 func (client *panStub) ExchangeToken(ctx context.Context, login *pan.Login) (pan.Tokens, error) {
 	if client.exchangeToken != nil {
 		return client.exchangeToken(ctx, login)
-	}
-	if client.Client != nil {
-		return client.Client.ExchangeToken(ctx, login)
 	}
 	return panTestTokens("login"), nil
 }
@@ -199,11 +190,11 @@ func directoryPage(directory domain.LibraryDirectory) pan.FilePage {
 func loginAccount(t testing.TB, d *drive.Drive, client *panStub, accountID string) {
 	t.Helper()
 	client.account = func(context.Context, string) (pan.Account, error) { return pan.Account{ID: accountID}, nil }
-	login, err := d.BeginLogin(t.Context())
+	login, err := d.BeginLogin(t.Context(), drive.Provider115)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status, err := d.LoginStatus(t.Context(), login.ID); err != nil || status.State != pan.LoginAuthorized {
+	if status, err := d.LoginStatus(t.Context(), drive.Provider115, login.ID); err != nil || status.State != pan.LoginAuthorized {
 		t.Fatalf("fixture login = %+v, %v", status, err)
 	}
 }

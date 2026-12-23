@@ -2,10 +2,10 @@ package schema
 
 import (
 	"entgo.io/ent"
+"github.com/ppxb/miyabi/internal/domain"
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
-	"github.com/ppxb/miyabi/internal/domain"
 )
 
 type File struct {
@@ -18,9 +18,7 @@ func (File) Mixin() []ent.Mixin {
 
 func (File) Fields() []ent.Field {
 	return []ent.Field{
-		field.String("file_id").
-			NotEmpty().
-			Unique(),
+		field.String("file_id").NotEmpty(),
 		field.Bool("is_folder").
 			Default(false).
 			Comment("True for an unresolved movie folder placeholder."),
@@ -45,8 +43,11 @@ func (File) Fields() []ent.Field {
 			Default(""),
 		field.String("scan_id").
 			Default(""),
+		field.String("sidecar_signature").
+			Default("").
+			Comment("Local import fingerprint of the NFO and artwork sidecars last applied; empty when unknown."),
 		field.JSON("download_links", []domain.DownloadLink{}).Optional(),
-		field.Int("movie_id").
+field.Int("movie_id").
 			StorageKey("movie_files").
 			Optional().
 			Nillable(),
@@ -64,7 +65,10 @@ func (File) Edges() []ent.Edge {
 
 func (File) Indexes() []ent.Index {
 	return []ent.Index{
+		index.Fields("account_id", "file_id").Unique(),
+		index.Fields("file_id"), // Legacy playback links carry only the provider file ID.
 		index.Fields("account_id", "root_id", "scan_id"),
 		index.Fields("movie_id", "account_id", "root_id"),
+		index.Fields("account_id", "root_id", "parent_id", "is_folder"),
 	}
 }

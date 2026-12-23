@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -92,6 +94,11 @@ func useToken[T any](ctx context.Context, s *accountSession, tokens pan.Tokens, 
 
 func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) error {
 	result := d.accountRefresh.DoChan(accountID, func() (any, error) {
+		done, ok := d.StartWork()
+		if !ok {
+			return nil, context.Canceled
+		}
+		defer done()
 		refreshContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamTimeout)
 		defer cancel()
 		record, err := d.accountRecord(refreshContext, accountID)
@@ -109,11 +116,13 @@ func (d *Drive) refreshAccountTokens(ctx context.Context, accountID string) erro
 		next, err := client.RefreshToken(refreshContext, tokens.RefreshToken)
 		if err != nil {
 			if errors.Is(err, pan.ErrUnauthorized) {
-				_ = d.removeAccount(refreshContext, accountID)
+				if markErr := d.markAccountInvalid(refreshContext, accountID, tokens.RefreshToken); markErr != nil {
+					slog.WarnContext(refreshContext, "mark pan account invalid", "account", accountID, "error", markErr)
+				}
 			}
 			return nil, fmt.Errorf("refresh pan credentials: %w", err)
 		}
-		if err := d.updateAccountTokens(refreshContext, accountID, next); err != nil {
+		if err := d.updateAccountTokens(refreshContext, accountID, tokens.RefreshToken, next); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -139,8 +148,10 @@ func readAccount[T any](ctx context.Context, s *accountSession, request func(str
 	if err != nil {
 		return zero, err
 	}
-	// Mount reports ok=false for a blank directory, so reject that here too.
-	if record.Directory.ID == "" || record.Directory.ID != s.source.Directory.ID {
+	// A session opened for a source is only valid while that directory stays mounted.
+	if s.source.Directory.ID != "" && !slices.ContainsFunc(record.Mounts, func(mount mountRecord) bool {
+		return mount.ID == s.source.Directory.ID
+	}) {
 		return zero, ErrSourceChanged
 	}
 	value, err := useToken(ctx, s, record.Tokens, request)
@@ -243,9 +254,7 @@ func (s *accountSession) OfflineTasks(ctx context.Context, page int) (pan.Offlin
 	if err != nil {
 		return result, err
 	}
-	if s.provider == ProviderGuangya {
-		// Guangya's task list does not expose the target directory. All tasks
-		// observed through this session belong to the mounted source.
+	if result.OmitsTargetDirectory {
 		for i := range result.Tasks {
 			if result.Tasks[i].DirectoryID == "" {
 				result.Tasks[i].DirectoryID = s.source.Directory.ID
@@ -260,26 +269,22 @@ func (s *accountSession) Commit(ctx context.Context, fn func(tx *ent.Tx) error) 
 }
 
 func (s *accountSession) WithSource(ctx context.Context, fn func() error) error {
-	if err := s.drive.commit.Lock(ctx); err != nil {
-		return err
-	}
-	defer s.drive.commit.Unlock()
-	if err := s.checkSource(); err != nil {
-		return err
-	}
-	return fn()
+	return s.drive.withAccountCommit(ctx, s.accountID, func() error {
+		if err := s.checkSource(); err != nil {
+			return err
+		}
+		return fn()
+	})
 }
 
 func (s *accountSession) CommitAccount(ctx context.Context, fn func(tx *ent.Tx) error) error {
-	if err := s.drive.commit.Lock(ctx); err != nil {
-		return err
-	}
-	defer s.drive.commit.Unlock()
-	if err := s.checkCredentials(ctx); err != nil {
-		return err
-	}
-	if s.drive.closedState() {
-		return context.Canceled
-	}
-	return ent.WithTx(ctx, s.drive.database, fn)
+	return s.drive.withAccountCommit(ctx, s.accountID, func() error {
+		if err := s.checkCredentials(ctx); err != nil {
+			return err
+		}
+		if s.drive.closedState() {
+			return context.Canceled
+		}
+		return ent.WithTx(ctx, s.drive.database, fn)
+	})
 }

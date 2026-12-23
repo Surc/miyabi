@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
-	"github.com/ppxb/miyabi/internal/domain"
 )
 
 var webSearchBoxRe = regexp.MustCompile(`(?is)<a href="/v/([A-Za-z0-9]+)"[^>]*class="box".*?<div class="video-title"><strong>([^<]*)</strong>`)
@@ -55,8 +54,13 @@ func (c *Client) ResolveMovieID(ctx context.Context, number string) (string, err
 					continue
 				}
 				queried[query] = true
-				if c.fingerprint == nil {
-					movies, err := c.Search(ctx, query, domain.SearchOptions{Zone: domain.ZoneAll, Page: 1, Limit: 100})
+				if c.fetch == nil {
+					var data wireMoviesData
+					err := c.getJSON(ctx, "/api/v2/search", url.Values{"q": {query}, "limit": {"100"}}, &data)
+					if err != nil {
+						return "", err
+					}
+					movies, err := moviesFromWire(ctx, data.Movies)
 					if err != nil {
 						return "", err
 					}

@@ -26,8 +26,6 @@ const (
 	// requestTimeout bounds network I/O after throttling; media transfers only bound the
 	// wait for response headers because video bodies stream for hours.
 	requestTimeout = netx.DefaultTimeout
-	// requestGap is retained for tests that assert the shared throttle policy.
-	requestGap = netx.DefaultRequestGap
 )
 
 // New creates a 115 client. 115 is always reached directly: routing it through
@@ -38,11 +36,9 @@ func New() *Client {
 	httpClient := netx.NewRestyClient(nil, netx.RestyOptions{}).SetPreRequestHook(preserveEmptyUserAgent)
 	httpClient.SetTransport(netx.NewThrottleTransport(netx.DefaultThrottleOptions(httpClient.GetClient().Transport)))
 
-	mediaTransport := netx.NewTransport(nil)
-	mediaTransport.ResponseHeaderTimeout = requestTimeout
 	return &Client{
 		http:  httpClient,
-		media: &http.Client{Transport: mediaTransport},
+		media: newMediaClient(nil),
 	}
 }
 
@@ -56,7 +52,7 @@ func (client *Client) request(request *resty.Request, method, endpoint string) (
 	if err != nil {
 		return nil, err
 	}
-	if response.StatusCode() == http.StatusUnauthorized {
+	if IsAuthRejection(response.StatusCode(), response.Body()) {
 		return nil, ErrUnauthorized
 	}
 	if response.StatusCode() == http.StatusTooManyRequests {
@@ -90,6 +86,9 @@ func authRequest[T any](client *Client, request *resty.Request, method, endpoint
 	}
 	if err := json.Unmarshal(response.Body(), &result); err != nil {
 		return result.Data, fmt.Errorf("decode 115 authorization response: %w", err)
+	}
+	if invalidCredential(result.Error) {
+		return result.Data, ErrUnauthorized
 	}
 	if result.Error != "" {
 		return result.Data, &apiError{Code: result.Errno, Message: result.Error}

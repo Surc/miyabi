@@ -27,10 +27,10 @@ func (service *Service) decorateArtwork(ctx context.Context, taskID int, input *
 	if bytes.Equal(poster, decorated) && doc.ArtworkExtension == input.Document.ArtworkExtension {
 		return poster, nil
 	}
-	if err := service.images.LockArtwork(ctx); err != nil {
+	if err := service.images.RLockArtwork(ctx); err != nil {
 		return nil, err
 	}
-	defer service.images.UnlockArtwork()
+	defer service.images.RUnlockArtwork()
 	if !bytes.Equal(poster, decorated) {
 		// Save a poster-derived thumbnail without replacing the original fanart.
 		derived, err := service.images.Restore(decorated, decorated)

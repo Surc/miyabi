@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -141,6 +140,12 @@ func extractToken(c *gin.Context) string {
 	return token
 }
 
+func setAuthCookie(c *gin.Context, token string, maxAge int) {
+	secure := isHTTPS(c)
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(cookieAuthToken, token, maxAge, "/", "", secure, true)
+}
+
 func sameOriginMiddleware() gin.HandlerFunc {
 	protection := http.NewCrossOriginProtection()
 	return func(c *gin.Context) {
@@ -150,10 +155,4 @@ func sameOriginMiddleware() gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-func setAuthCookie(c *gin.Context, token string, maxAge int) {
-	secure := c.Request.TLS != nil || strings.EqualFold(c.Request.Header.Get("X-Forwarded-Proto"), "https")
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(cookieAuthToken, token, maxAge, "/", "", secure, true)
 }

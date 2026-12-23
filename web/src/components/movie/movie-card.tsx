@@ -15,7 +15,7 @@ export function MovieCard({
   hideContent,
   children
 }: {
-  movie: { code: string; title: string; cover?: string }
+  movie: { code: string; title?: string; cover?: string }
   coverOverlay?: ReactNode
   state?: ReactNode
   description?: ReactNode
@@ -23,8 +23,11 @@ export function MovieCard({
   hideContent?: boolean
   children?: ReactNode
 }) {
-  const showContent = !(hideContent ?? (coverOverlay != null && description == null && children == null))
-  const title = movieDisplayTitle(movie.code, movie.title)
+  const showContent = !(
+    hideContent ??
+    (coverOverlay != null && description == null && children == null)
+  )
+  const title = movieDisplayTitle(movie.code, movie.title ?? '')
   const heading = <h3 className="truncate text-sm leading-5 font-semibold">{title}</h3>
   return (
     <Card size="sm" className="h-full gap-0 py-0">

@@ -6,7 +6,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import { MovieDetailTrigger } from '@/features/movie-detail/detail-trigger'
 import { MovieDetailDialogContext } from '@/features/movie-detail/dialog-context'
-import { LibraryMovieCard } from '@/features/library/movie-card'
+import { LibraryMovieCardView } from '@/features/library/movie-card'
+
+// The library card is called directly to inspect its element tree, so its
+// useState is replaced by a no-op setter.
+vi.mock('react', async importOriginal => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initialState: unknown) => [initialState, vi.fn()]
+  }
+})
 
 function renderTrigger(overrides: Partial<ComponentProps<typeof MovieDetailTrigger>> = {}) {
   const openMovie = vi.fn()
@@ -120,7 +130,7 @@ test('recommendations prioritize their request before opening in the dialog', ()
 
 test('library cards always use an explicit local detail target', () => {
   for (const javdb_id of [undefined, '', 'javdb-movie']) {
-    const card = LibraryMovieCard({
+    const card = LibraryMovieCardView({
       movie: {
         id: 42,
         code: 'ABP-123',
@@ -140,6 +150,8 @@ test('library cards always use an explicit local detail target', () => {
     assert.match(html, />中文<\/span>/)
     const event = click()
     props.onClick?.(event)
-    assert.deepEqual(openMovie.mock.calls, [[{ libraryId: 42 }, event.currentTarget]])
+    assert.deepEqual(openMovie.mock.calls, [
+      [{ libraryId: 42, code: 'ABP-123' }, event.currentTarget]
+    ])
   }
 })

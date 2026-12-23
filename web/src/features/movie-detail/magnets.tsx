@@ -6,7 +6,8 @@ import {
   CopyIcon,
   SkipForwardIcon
 } from 'lucide-react'
-import { useState } from 'react'
+import { beginOfflinePending, endOfflinePending } from '@/features/tasks/pending-offline'
+import { useState, useRef } from 'react'
 
 import type { DiscoverMagnet, useDiscoverMagnets } from '@/api/discover'
 import { describeApiError, isPanUnauthorized } from '@/api/client'
@@ -87,6 +88,7 @@ type DownloadResource = Pick<
 export type OfflineAccount = {
   id: string
   name: string
+  directoryID: string
   directory: string
   provider: PanProvider
 }
@@ -126,18 +128,20 @@ export function MovieMagnets({
   const unauthorized = isPanUnauthorized(panAccounts.error)
   const accounts: OfflineAccount[] = unauthorized
     ? []
-    : (panAccounts.data ?? [])
-        .filter(status => status.connected && status.account && status.directory)
-        .map(status => ({
-          id: status.account!.id,
-          name: status.account!.name || status.account!.id,
-          directory: status.directory!.name,
-          provider: panProvider(status.provider)
-        }))
+    : (panAccounts.data ?? []).flatMap(status =>
+        status.connected && status.account
+          ? (status.directories ?? []).map(directory => ({
+              id: status.account!.id,
+              directoryID: directory.id,
+              name: status.account!.name || status.account!.id,
+              directory: directory.path || directory.name,
+              provider: panProvider(status.provider)
+            }))
+          : []
+      )
   const hasAccounts = (panAccounts.data?.length ?? 0) > 0
   const connected = useTaskStreamConnected()
   const offline = useMovieOfflineTasks(code ?? movieID, !connected)
-  const tasks = new Map((offline.data?.tasks ?? []).map(task => [task.hash, task] as const))
   for (const video of videos ?? []) {
     for (const link of video.download_links ?? []) {
       const resource = links.get(link.key)
@@ -158,6 +162,33 @@ export function MovieMagnets({
       }
     }
   }
+  const operationInFlight = useRef(false)
+  const [operation, setOperation] = useState<{ hash: string; action: 'add' | 'next' } | null>(null)
+  const tasks = new Map((offline.data?.tasks ?? []).map(task => [task.hash, task] as const))
+  async function runOperation(
+    hash: string,
+    action: 'add' | 'next',
+    execute: () => Promise<OfflineSubmission>
+  ) {
+    // The ref also closes the gap before React commits the disabled buttons.
+    if (operationInFlight.current) return
+    operationInFlight.current = true
+    setOperation({ hash, action })
+    const pendingKey = action === 'add' ? beginOfflinePending(code, hash) : undefined
+    try {
+      notifyOfflineTask(await execute())
+    } catch (error) {
+      if (action === 'add') {
+        notifyTaskError(`offline:submit-error:${code}`, '加入网盘失败', describeApiError(error))
+      }
+      // The next mutation already provides its error toast through meta.
+    } finally {
+      if (pendingKey) endOfflinePending(pendingKey)
+      operationInFlight.current = false
+      setOperation(null)
+    }
+  }
+
   const checkingStatus = offline.isPending
   const [copiedHash, setCopiedHash] = useState('')
   const [copyError, setCopyError] = useState(false)
@@ -179,6 +210,8 @@ export function MovieMagnets({
         key={`${movieID}:${resource.hash}`}
         movieID={javdbID || movieID}
         resource={resource}
+        writing={operation !== null}
+        runOperation={runOperation}
         task={tasks.get(resource.hash)}
         checkingStatus={checkingStatus}
         statusError={offline.isError}
@@ -247,6 +280,8 @@ export function MovieMagnets({
 }
 
 function ResourceCard({
+  writing,
+  runOperation,
   movieID,
   resource,
   task,
@@ -258,6 +293,12 @@ function ResourceCard({
 }: {
   movieID: string
   resource: DownloadResource
+  writing: boolean
+  runOperation: (
+    hash: string,
+    action: 'add' | 'next',
+    execute: () => Promise<OfflineSubmission>
+  ) => Promise<void>
   task?: OfflineSubmission
   checkingStatus: boolean
   statusError: boolean
@@ -269,7 +310,7 @@ function ResourceCard({
   const next = useOfflineControl('next', movieID)
   const linked = Boolean(resource.videos?.length)
   const submitted = task !== undefined && task.phase !== 'available'
-  const busy = add.isPending || (checkingStatus && !submitted)
+  const busy = writing || add.isPending || (checkingStatus && !submitted)
   const providers = new Set(accounts.map(account => account.provider))
   let label =
     providers.size === 1 && providers.has('guangya')
@@ -292,20 +333,13 @@ function ResourceCard({
   const error = !add.isPending ? task?.error : undefined
   const disabled = busy || statusError || submitted || accounts.length === 0
   const pendingSubmit = busy || (task ? isOfflineTaskActive(task) : false)
-  const submit = (accountID: string) =>
-    add.mutate(
-      resource.page
-        ? { accountID, ed2k: resource.hash, page: resource.page }
-        : { accountID, hash: resource.hash },
-      {
-        onSuccess: submission => notifyOfflineTask(submission),
-        onError: submitError =>
-          notifyTaskError(
-            `offline:submit-error:${movieID}`,
-            '加入网盘失败',
-            describeApiError(submitError)
-          )
-      }
+  const submit = (accountID: string, directoryID: string) =>
+    runOperation(resource.hash, 'add', () =>
+      add.mutateAsync(
+        resource.page
+          ? { accountID, directoryID, ed2k: resource.hash, page: resource.page }
+          : { accountID, directoryID, hash: resource.hash }
+      )
     )
 
   return (
@@ -351,14 +385,22 @@ function ResourceCard({
                 type="button"
                 variant="outline"
                 size="icon-sm"
-                title="尝试下一条磁力"
-                disabled={next.isPending || statusError}
-                onClick={() => next.mutate(task.task_id)}
+                aria-label="尝试下一条磁力"
+                disabled={writing || next.isPending || statusError}
+                onClick={() =>
+                  runOperation(resource.hash, 'next', () => next.mutateAsync(task.task_id))
+                }
               >
                 {next.isPending ? <Spinner /> : <SkipForwardIcon />}
               </Button>
             ) : null}
-            <Button type="button" variant="outline" size="icon-sm" onClick={onCopy}>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label="复制下载链接"
+              onClick={onCopy}
+            >
               {copied ? <CheckIcon /> : <CopyIcon />}
             </Button>
             {!linked && accounts.length > 1 ? (
@@ -378,9 +420,9 @@ function ResourceCard({
                     <DropdownMenuSeparator />
                     {accounts.map(account => (
                       <DropdownMenuItem
-                        key={account.id}
+                        key={[account.id, account.directoryID].join(':')}
                         className="items-start"
-                        onClick={() => submit(account.id)}
+                        onClick={() => submit(account.id, account.directoryID)}
                       >
                         <CloudDownloadIcon className="mt-0.5" />
                         <div className="min-w-0 flex-1">
@@ -402,7 +444,7 @@ function ResourceCard({
                 type="button"
                 size="sm"
                 disabled={disabled}
-                onClick={() => submit(accounts[0]!.id)}
+                onClick={() => submit(accounts[0]!.id, accounts[0]!.directoryID)}
               >
                 <SubmitLabel pending={pendingSubmit} submitted={submitted} label={label} />
               </Button>

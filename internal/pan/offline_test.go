@@ -18,6 +18,12 @@ func TestOfflineProgressRetainsPrecisionAndRejectsNonFiniteValues(t *testing.T) 
 	if err != nil || !unknown.ProgressUnknown {
 		t.Fatal("missing progress was treated as zero")
 	}
+	for value, want := range map[string]int{"-0.5": 0, "100.5": 100} {
+		task, err := (offlineTaskWire{Progress: json.Number(value)}).task()
+		if err != nil || task.Progress != want || task.RawProgress != float64(want) || task.ProgressUnknown {
+			t.Fatalf("progress %s: %+v, %v", value, task, err)
+		}
+	}
 	for _, value := range []string{"NaN", "+Inf", "-Inf"} {
 		if _, err := (offlineTaskWire{Progress: json.Number(value)}).task(); err == nil {
 			t.Fatalf("accepted %s", value)
@@ -40,7 +46,7 @@ func TestAddOfflineChecksTheIndividualSubmissionResult(t *testing.T) {
 	}{
 		{
 			name: "accepted",
-			body: fmt.Sprintf(`{"state":true,"code":0,"data":[{"state":true,"code":0,"info_hash":%q}]}`, hash),
+			body: fmt.Sprintf(`{"state":true,"code":0,"data":[{"state":true,"code":0,"info_hash":%q}]}`, strings.ToUpper(hash)),
 		},
 		{
 			name:    "individual rejection",
@@ -103,7 +109,7 @@ func TestOfflineTasksDecodesMixedProgress(t *testing.T) {
 					t.Errorf("unexpected request: %s %s", request.Method, request.URL)
 				}
 				body := fmt.Sprintf(`{"state":true,"code":0,"data":{"page_count":2,"tasks":[
-					{"info_hash":"downloading","status":1,"percentDone":%s,"wp_path_id":"42"},
+					{"info_hash":"DOWNLOADING","status":1,"percentDone":%s,"wp_path_id":"42"},
 					{"info_hash":"completed","status":2,"percentDone":100.0,"file_id":"video","wp_path_id":"42"},
 					{"info_hash":"queued","status":0,"percentDone":null,"wp_path_id":"42"}
 				]}}`, tc.progress)
@@ -123,5 +129,20 @@ func TestOfflineTasksDecodesMixedProgress(t *testing.T) {
 				t.Fatalf("unexpected offline page: %+v", page)
 			}
 		})
+	}
+}
+
+func TestMagnetHash(t *testing.T) {
+	const want = "62cb85b6c39d7038b330ef922fe7bb830394e311"
+	for _, suffix := range []string{"", "&dn=x", "?dn=x", "#fragment"} {
+		got, ok := MagnetHash("  magnet:?xt=urn:BTIH:" + strings.ToUpper(want) + suffix + "  ")
+		if !ok || got != want {
+			t.Fatalf("suffix %q: hash=%q ok=%t", suffix, got, ok)
+		}
+	}
+	for _, bad := range []string{want, "btih:" + want[:39], "btih:" + want + "a", "btih:" + want[:39] + "z"} {
+		if _, ok := MagnetHash(bad); ok {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }

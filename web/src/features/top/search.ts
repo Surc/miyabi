@@ -1,4 +1,4 @@
-import { parseSearchPage } from '@/lib/search-schema'
+import { parsePositiveInteger } from '@/lib/search-schema'
 
 export const TOP_CATEGORIES = [
   { id: 'all', label: '总榜' },
@@ -20,7 +20,7 @@ export function validateTopSearch(search: Record<string, unknown>): TopSearch {
   ) {
     throw new Error('榜单无效')
   }
-  const page = parseSearchPage(search.page)
-  if (page && page > 1_000_000) throw new Error('页码无效')
-  return { ...(board ? { board } : {}), ...(page ? { page } : {}) }
+  const page = parsePositiveInteger(search.page)
+  if (search.page !== undefined && (!page || page > 1_000_000)) throw new Error('页码无效')
+  return { ...(board ? { board } : {}), ...(page && page > 1 ? { page } : {}) }
 }

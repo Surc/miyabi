@@ -115,7 +115,7 @@ func (s *Service) DeleteMovieSubtitle(ctx context.Context, id, videoID int, trac
 }
 
 func (s *Service) withSubtitleVideo(ctx context.Context, id, videoID int, run func(*os.Root, string, SubtitleVideo) error) error {
-	return s.withSubtitleMedia(ctx, id, func(root *os.Root, dir string, videos []SubtitleVideo) error {
+	return s.withSubtitleMedia(ctx, id, videoID, func(root *os.Root, dir string, videos []SubtitleVideo) error {
 		for _, video := range videos {
 			if video.ID == videoID {
 				return run(root, dir, video)

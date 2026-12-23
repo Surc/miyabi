@@ -9,7 +9,6 @@ import (
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
-	"github.com/ppxb/miyabi/internal/ent/movie"
 )
 
 // CatalogueMagnetsByCode returns domain magnets for a catalogue code in a
@@ -38,19 +37,14 @@ func (service *Service) magnetsByCode(ctx context.Context, code, javdbID string)
 	}
 	javdbID = strings.TrimSpace(javdbID)
 	if javdbID == "" {
-		if record, err := service.database.Movie.Query().Where(movie.CodeEQ(code)).Only(ctx); err == nil {
-			javdbID = domain.ValueOrZero(record.JavdbID)
-			if javdbID == "" && record.Metadata != nil {
-				javdbID = record.Metadata.SourceID(domain.MagnetSourceJavDB)
-			}
-		}
+		javdbID = service.storedJavDBID(ctx, code)
 	}
 	key := "code:" + code
 	if javdbID != "" {
 		// A result without JavDB must not answer a request that can include it.
 		key += "|javdb:" + javdbID
 	}
-	ref := domain.MovieRef{Code: code, JavDBID: javdbID}
+	ref := domain.MovieRef{Code: code, JavdbID: javdbID}
 	// Partial results are cached too: a missing source is usually a lasting
 	// block or cooldown, and re-querying every source on each page load is what
 	// made this cache ineffective. Empty results expire sooner so a release
@@ -93,7 +87,7 @@ func (service *Service) HasMagnet(ctx context.Context, movieID, hash string) (bo
 func (service *Service) magnetsByMovieID(ctx context.Context, movieID string) ([]domain.Magnet, error) {
 	detail, err := service.CatalogueDetail(ctx, movieID)
 	if err != nil {
-		magnets, _, err := service.aggregator.FindDetailed(ctx, domain.MovieRef{JavDBID: movieID})
+		magnets, _, err := service.aggregator.FindDetailed(ctx, domain.MovieRef{JavdbID: movieID})
 		return magnets, err
 	}
 	for _, source := range detail.Sources {

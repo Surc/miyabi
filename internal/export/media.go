@@ -47,7 +47,7 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	changed := false
 	expected := make(map[string]bool)
 	write := func(name string, body []byte) error {
-		expected[name] = true
+		expected[strings.ToLower(name)] = true
 		path := filepath.Join(destDir, name)
 		before, err := os.ReadFile(path)
 		if err == nil && bytes.Equal(before, body) {
@@ -82,8 +82,8 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	// 1. Write poster and fanart FIRST
 	posterName, fanartName := "poster.jpg", "fanart.jpg"
 	for dir := range directories {
-		expected[filepath.Join(dir, posterName)] = true
-		expected[filepath.Join(dir, fanartName)] = true
+		expected[strings.ToLower(filepath.Join(dir, posterName))] = true
+		expected[strings.ToLower(filepath.Join(dir, fanartName))] = true
 		if len(poster) > 0 {
 			if err := write(filepath.Join(dir, posterName), poster); err != nil {
 				return changed, fmt.Errorf("write poster: %w", err)
@@ -137,7 +137,16 @@ func WriteMedia(cfg Config, code string, doc nfo.Movie, videos []pan.File, poste
 	}
 	// Delete only exact generated names, after all replacement files exist.
 	for _, name := range previous {
-		if !expected[name] {
+		if !expected[strings.ToLower(name)] {
+			if strings.EqualFold(filepath.Ext(name), ".strm") {
+				marked, err := hasMiyabiMarker(filepath.Join(destDir, name))
+				if err != nil {
+					return changed, err
+				}
+				if !marked {
+					continue
+				}
+			}
 			if err := os.Remove(filepath.Join(destDir, name)); err != nil {
 				return changed, err
 			}

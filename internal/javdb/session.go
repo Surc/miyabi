@@ -8,12 +8,10 @@ import (
 	"strings"
 	"time"
 
-	http "github.com/bogdanfinn/fhttp"
 	"github.com/ppxb/miyabi/internal/domain"
-	"github.com/ppxb/miyabi/internal/netx"
+	"net/http"
 )
 
-var ErrLoginRequired = errors.New("JavDB login required")
 var ErrAccountDisabled = domain.E(domain.KindUpstream, "JavDB 账号已被禁用", nil)
 
 const loginRequiredMessage = "JavDB 要求登录才能访问此内容"
@@ -87,15 +85,8 @@ func (c *Client) CheckSession(ctx context.Context) (SessionStatus, error) {
 // retry or switch routes after receiving an authenticated response.
 func (c *Client) getSessionJSON(ctx context.Context, path string, params url.Values, destination any) error {
 	return c.sendSessionRequest(ctx, func(token string) error {
-		transport, err := c.sessionTransport()
-		if err != nil {
-			return err
-		}
-		defer transport.closeIdleConnections()
-		if err := c.waitCooldown(ctx, time.Now().Add(maxRateLimitWait)); err != nil {
-			return err
-		}
-		return transport.getJSONWithToken(ctx, path, params, destination, token)
+		return c.transport.getJSON(withAuthToken(ctx, token), path, params, destination)
+
 	})
 }
 
@@ -132,49 +123,31 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 		return "", domain.E(domain.KindInvalid, "请输入有效的 JavDB 账号和密码", nil)
 	}
 	deadline := time.Now().Add(maxRateLimitWait)
-	if err := c.waitCooldown(ctx, deadline); err != nil {
-		return "", err
+	route, ok := c.transport.(*transport)
+	if !ok {
+		return "", ErrLoginRequired
 	}
-	transport, err := c.sessionTransport()
-	if err != nil {
-		return "", err
-	}
-	defer transport.closeIdleConnections()
 	if err := c.waitRequest(ctx, deadline); err != nil {
 		return "", err
 	}
-	token, err := transport.login(ctx, username, password)
+	token, err := route.login(ctx, username, password)
 	c.deferRateLimit(err)
 	return token, err
 }
-
-func (c *Client) sessionTransport() (*transport, error) {
-	// Keep any response cookies out of the anonymous client's cookie jar.
-	var proxy *url.URL
-	if c.options.Proxy != nil {
-		proxy = c.options.Proxy.Resolve()
+func (c *Client) deferRateLimit(err error) {
+	var response *HTTPError
+	if errors.As(err, &response) && response.StatusCode == 429 {
+		c.deferRequests(response.RetryAfter)
 	}
-	client, err := netx.NewFingerprintClient(netx.FingerprintOptions{
-		Timeout: c.options.Timeout, Proxy: proxy, CookieJar: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return newTransport(apiBaseURL, client, c.options)
 }
 
 func (t *transport) login(ctx context.Context, username, password string) (string, error) {
 	form := url.Values{"username": {username}, "password": {password}}
-	request, err := t.newRequest(ctx, http.MethodPost, "/api/v1/sessions", nil, strings.NewReader(form.Encode()), time.Now().Unix())
-	if err != nil {
-		return "", err
-	}
-	request.Header.Set("content-type", "application/x-www-form-urlencoded")
 	var data struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
 	}
-	if err := t.doJSON(request, &data); err != nil {
+	if err := t.postForm(ctx, "/api/v1/sessions", form, &data); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

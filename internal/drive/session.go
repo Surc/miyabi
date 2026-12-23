@@ -49,16 +49,16 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 	if record.Tokens.AccessToken == "" {
 		return nil, pan.ErrUnauthorized
 	}
-	if record.Directory.ID != expected.Directory.ID {
+	if !slices.ContainsFunc(record.Mounts, func(mount mountRecord) bool {
+		return mount.ID == expected.Directory.ID
+	}) {
 		return nil, ErrSourceChanged
 	}
 	client, ok := d.providerClient(record.Provider)
 	if !ok {
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
-	if record.Provider != Provider115 {
-		expected.Provider = record.Provider
-	}
+	expected.Provider = record.Provider
 	return &accountSession{
 		drive:       d,
 		client:      client,
@@ -73,11 +73,11 @@ func (d *Drive) OpenSource(ctx context.Context, expected domain.LibrarySource) (
 // OpenFileSource opens the session that owns an indexed file after verifying
 // its account is still mounted at the recorded root.
 func (d *Drive) OpenFileSource(ctx context.Context, accountID, rootID string) (Session, domain.LibrarySource, error) {
-	source, ok, err := d.Mount(ctx, accountID)
+	source, ok, err := d.MountFor(ctx, accountID, rootID)
 	if err != nil {
 		return nil, domain.LibrarySource{}, err
 	}
-	if !ok || source.Directory.ID != rootID {
+	if !ok {
 		return nil, domain.LibrarySource{}, ErrSourceChanged
 	}
 	sess, err := d.OpenSource(ctx, source)

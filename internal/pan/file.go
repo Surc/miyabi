@@ -26,30 +26,38 @@ func (client *Client) RecycleFile(ctx context.Context, token, fileID, parentID s
 }
 
 type Directory struct {
-	ID   string
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// DirectoryInfo is the metadata needed to mount a directory without listing
+// its contents: its canonical name and its path from the provider root.
+type DirectoryInfo struct {
 	Name string
+	Path []Directory
 }
 
 type File struct {
-	ID          string
-	ParentID    string
-	Name        string
-	IsDirectory bool
-	Size        int64
-	PickCode    string
-	SHA1        string
+	ID          string `json:"id"`
+	ParentID    string `json:"parent_id"`
+	Name        string `json:"name"`
+	IsDirectory bool   `json:"is_directory"`
+	Size        int64  `json:"size"`
+	PickCode    string `json:"pick_code"`
+	SHA1        string `json:"sha1"`
 	// GCID is the Guangya content id used by its VOD playback endpoint. It is
 	// empty for 115 files.
-	GCID string
+	GCID string `json:"-"`
 	// UploadTime is the 115 upload timestamp in Unix seconds (the "upt" field).
-	UploadTime int64
+	UploadTime int64 `json:"-"`
 }
 
 type FilePage struct {
-	Files   []File
-	Path    []Directory
-	Total   int
-	HasMore bool
+	Files      []File
+	Path       []Directory
+	Total      int
+	HasMore    *bool
+	NextOffset int
 }
 
 func (client *Client) List(ctx context.Context, accessToken, directoryID string, offset, limit int) (FilePage, error) {
@@ -94,7 +102,7 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 	}
 	page := FilePage{
 		Files: make([]File, len(result.Data)), Path: make([]Directory, len(result.Path)),
-		Total: int(total), HasMore: int64(offset+len(result.Data)) < total,
+		Total: int(total), HasMore: new(int64(offset+len(result.Data)) < total),
 	}
 	for index, file := range result.Data {
 		if file.Category != "0" && file.Category != "1" {
@@ -118,6 +126,20 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 		page.Path[index] = Directory{ID: directory.ID.String(), Name: directory.Name}
 	}
 	return page, nil
+}
+
+// ResolveDirectory returns a directory's name and path from one listing
+// request. 115 includes the ancestry chain with every file list response, so
+// no extra detail lookups are needed.
+func (client *Client) ResolveDirectory(ctx context.Context, accessToken, directoryID string) (DirectoryInfo, error) {
+	page, err := client.List(ctx, accessToken, directoryID, 0, 1)
+	if err != nil {
+		return DirectoryInfo{}, err
+	}
+	if len(page.Path) == 0 {
+		return DirectoryInfo{}, ErrNotFound
+	}
+	return DirectoryInfo{Name: page.Path[len(page.Path)-1].Name, Path: page.Path}, nil
 }
 
 // SHA1 computes the uppercase hexadecimal SHA-1 digest for a byte slice.

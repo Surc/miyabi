@@ -209,6 +209,29 @@ func TestReconcilePagesPreparationWithoutHoldingDatabaseWriter(t *testing.T) {
 	}
 }
 
+func TestReconcilePropagatesOfflineTaskIDToScrapeJobs(t *testing.T) {
+	run := reconcileFixture(t, 1, 1)
+	ctx := t.Context()
+	record := run.scanner.db.OfflineDownload.Create().SetCode("TEST-000").
+		SetHash("fixture-hash").SetInfoHash("fixture-hash").
+		SetAccountID(run.payload.Source.AccountID).SetDirectoryID(run.payload.Source.Directory.ID).
+		SetFileID("").SetFileIds(nil).SetScanTaskID(0).SetAwaitingLocation(false).SaveX(ctx)
+	run.payload.OfflineTaskID = record.ID
+	if err := run.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	jobs := run.scanner.db.Task.Query().Where(task.TypeEQ("scrape")).AllX(ctx)
+	if len(jobs) == 0 {
+		t.Fatal("no scrape jobs queued")
+	}
+	for _, job := range jobs {
+		input, err := tasks.DecodePayload[scrape.MetadataPayload](job.Payload)
+		if err != nil || input.OfflineTaskID != record.ID {
+			t.Fatalf("job %d offline task id = %d, err=%v", job.ID, input.OfflineTaskID, err)
+		}
+	}
+}
+
 func TestReconcileHoldsSourceLockOnlyForDatabaseCommit(t *testing.T) {
 	run := reconcileFixture(t, 3, 2)
 	probe := &sourceLockProbe{}
@@ -417,7 +440,7 @@ func TestReconcileRetryNotifiesExportsWrittenBeforeFailedCommit(t *testing.T) {
 	failure := errors.New("notification write failed")
 	fail := true
 	run.scanner.notifier = localNotifier(func(ctx context.Context, tx *ent.Tx, path string) error {
-		if err := tx.EmbyNotification.Create().SetPath(path).OnConflictColumns(embynotification.FieldPath).UpdateNewValues().Exec(ctx); err != nil {
+		if err := tx.EmbyNotification.Create().SetTarget("emby").SetPath(path).OnConflictColumns(embynotification.FieldTarget, embynotification.FieldPath).UpdateNewValues().Exec(ctx); err != nil {
 			return err
 		}
 		if count := run.scanner.db.EmbyNotification.Query().CountX(ctx); count != 0 {

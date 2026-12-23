@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -56,7 +57,7 @@ func TestReadMetadataOnlyThrottlesDownloadURL(t *testing.T) {
 				t.Fatalf("body=%q err=%v", body, err)
 			}
 		}
-		if len(requestedAt) != 2 || requestedAt[0] != 0 || requestedAt[1] != requestGap {
+		if len(requestedAt) != 2 || requestedAt[0] != 0 || requestedAt[1] != netx.DefaultRequestGap {
 			t.Fatalf("expected only API requests to be throttled, CDN times=%v", requestedAt)
 		}
 		if client.media.Timeout != 0 {
@@ -204,4 +205,28 @@ func TestReadMetadataCancellationDuringBackoff(t *testing.T) {
 			t.Fatalf("calls=%d elapsed=%v err=%v", calls, time.Since(start), err)
 		}
 	})
+}
+
+func TestReadMetadataRangeBoundsIgnoredAndPartialRanges(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		limit        int64
+		header, want string
+	}{
+		{200, 3, "bytes=0-2", "abc"},
+		{206, 0, "bytes=0-2097151", "abcdef"},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Range"); got != tc.header {
+				t.Errorf("Range=%q want %q", got, tc.header)
+			}
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, "abcdef")
+		}))
+		got, err := ReadMetadataRange(t.Context(), server.Client(), server.URL, tc.limit, "test", func(r *http.Response) error { return errors.New(r.Status) })
+		server.Close()
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("status=%d body=%q err=%v", tc.status, got, err)
+		}
+	}
 }

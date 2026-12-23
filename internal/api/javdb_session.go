@@ -13,7 +13,7 @@ import (
 type javdbSessionManager interface {
 	JavDBSessionStatus(context.Context) javdb.SessionStatus
 	CheckJavDBSession(context.Context) (javdb.SessionStatus, error)
-	LoginJavDB(context.Context, string, string) error
+	LoginJavDBSession(context.Context, string, string) error
 	LogoutJavDB(context.Context) error
 	SearchWithJavDBSession(context.Context, string, domain.SearchOptions) ([]catalogue.Movie, error)
 }
@@ -63,7 +63,7 @@ func registerJavDBSession(settings *gin.RouterGroup, catalogue CatalogueManager)
 		if !ok {
 			return
 		}
-		err := service.LoginJavDB(c.Request.Context(), variables.Username, variables.Password)
+		err := service.LoginJavDBSession(c.Request.Context(), variables.Username, variables.Password)
 		respond(c, javdbSessionResponse(javdb.SessionSignedIn), err)
 	})
 	group.DELETE("", func(c *gin.Context) {

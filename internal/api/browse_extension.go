@@ -101,6 +101,10 @@ func registerBrowseExtension(protected *gin.RouterGroup, service BrowseExtension
 		if !ok {
 			return
 		}
+		if err := q.validate(); err != nil {
+			c.Error(badRequest(err))
+			return
+		}
 		result, err := service.BrowsePage(c.Request.Context(), domain.BrowseOptions{Zone: domain.Zone(q.Zone), EntityType: domain.EntityType(q.EntityType), EntityID: q.EntityID, Main: q.Main, TagIDs: q.TagIDs, Year: q.Year, Month: q.Month, Sort: q.Sort, Order: q.Order, Page: q.Page, Limit: q.Limit}, refresh)
 		respond(c, result, err)
 	})
@@ -113,7 +117,7 @@ func registerBrowseExtension(protected *gin.RouterGroup, service BrowseExtension
 		if !ok {
 			return
 		}
-		result, err := service.SearchPage(c.Request.Context(), q.Query, domain.SearchOptions{Page: q.Page, Limit: q.Limit}, refresh)
+		result, err := service.SearchPage(c.Request.Context(), q.Q, domain.SearchOptions{Page: q.Page, Limit: q.Limit}, refresh)
 		respond(c, result, err)
 	})
 	group.GET("/movies/:id/resources", func(c *gin.Context) {

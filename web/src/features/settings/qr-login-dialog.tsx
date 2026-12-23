@@ -1,12 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2Icon, QrCodeIcon, RefreshCwIcon } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { useEffect, useEffectEvent, useRef, useState, type ReactElement } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactElement } from 'react'
 import { toast } from 'sonner'
+import { cn } from 'cn'
 
 import {
-  invalidatePanSource,
-  panKeys,
+  refreshPanAccounts,
   useBeginLogin,
   useLoginStatus,
   type LoginProvider,
@@ -24,13 +24,13 @@ import {
 } from '@/components/ui/dialog'
 
 const loginConfig = {
-  pan: {
+  '115': {
     title: '登录 115 网盘',
     description: '请使用 115 手机客户端扫码，并在手机上确认登录。',
     expiredMessage: '二维码已过期，正在刷新。',
     canceledMessage: '已取消授权，可以重新扫码。',
     refreshExpired: true,
-    deferAuthorized: false
+    qrImage: true
   },
   guangya: {
     title: '登录光鸭云盘',
@@ -38,7 +38,7 @@ const loginConfig = {
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
     refreshExpired: false,
-    deferAuthorized: true
+    qrImage: false
   },
   pikpak: {
     title: '登录 PikPak',
@@ -46,7 +46,7 @@ const loginConfig = {
     expiredMessage: '二维码已过期，请重新获取。',
     canceledMessage: '已取消授权或会话已被替换，请重新扫码。',
     refreshExpired: false,
-    deferAuthorized: true
+    qrImage: false
   }
 } as const
 
@@ -63,9 +63,11 @@ export function QrLoginDialog({
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const login = useBeginLogin(provider)
-  // Binding a Guangya/PikPak account switches the source card away from its
-  // login branch, which unmounts this dialog. Report the account only after the
-  // exit animation completes.
+  const beginLogin = login.mutate
+  const retryLogin = useCallback(() => beginLogin(), [beginLogin])
+  // Binding an account switches the source card away from its login branch,
+  // which unmounts this dialog. Report the account only after the exit
+  // animation completes for every provider.
   const authorizedAccountID = useRef('')
 
   function changeOpen(next: boolean) {
@@ -75,18 +77,15 @@ export function QrLoginDialog({
       // but keep it mounted while closing so the exit animation stays stable.
       login.reset()
       login.mutate()
-    } else {
-      void queryClient.invalidateQueries({ queryKey: panKeys.accounts })
     }
   }
 
   function completeLogin(accountID: string) {
-    invalidatePanSource(queryClient)
-    if (config.deferAuthorized) authorizedAccountID.current = accountID
+    const trimmed = accountID.trim()
+    if (!trimmed) return
+    authorizedAccountID.current = trimmed
+    void refreshPanAccounts(queryClient)
     changeOpen(false)
-    if (!config.deferAuthorized && onAuthorized && accountID) {
-      onAuthorized(accountID)
-    }
   }
 
   function finishClose(next: boolean) {
@@ -99,11 +98,7 @@ export function QrLoginDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={changeOpen}
-      onOpenChangeComplete={config.deferAuthorized ? finishClose : undefined}
-    >
+    <Dialog open={open} onOpenChange={changeOpen} onOpenChangeComplete={finishClose}>
       <DialogTrigger render={children} />
       <DialogContent>
         <DialogHeader>
@@ -116,7 +111,7 @@ export function QrLoginDialog({
           session={login.data}
           pending={login.isPending}
           failed={login.isError}
-          onRetry={() => login.mutate()}
+          onRetry={retryLogin}
           onAuthorized={completeLogin}
         />
       </DialogContent>
@@ -143,24 +138,30 @@ function LoginContent({
   const status = useLoginStatus(provider, session?.id ?? '')
   const state = status.data?.state
   const rateLimited = state === 'rate_limited'
+  const accountID = status.data?.account_id?.trim() ?? ''
   // A failing poll retries on its own budget before it reports an error, so an
   // error is a run of failures long enough to mean the backend is unreachable.
   // Until then the last answer stays on screen and the retries only show as such.
   const exhausted = status.isError
   const retrying = !exhausted && status.failureCount > 0
-  const deadCode = failed || state === 'expired' || state === 'canceled'
-  const showQR = !!session && !deadCode && !rateLimited
+  const missingAccount = state === 'authorized' && accountID === ''
+  const deadCode = failed || state === 'expired' || state === 'canceled' || missingAccount
+  const failedState = failed || exhausted || missingAccount
+  // A failing poll keeps the QR code on screen: it is the one the user is aiming
+  // at, and it may still be live once the connection recovers.
+  const showQR = session !== undefined && !!session.qr_code_url && !deadCode && !rateLimited
   const needsRetry = exhausted || deadCode
   const refreshedSessionId = useRef<string | null>(null)
-  // onAuthorized changes identity on every parent render; an effect event reads
-  // the latest one without re-running the effect. The status query stops polling
+  // Callbacks can change identity on parent renders; effect events read the
+  // latest ones without re-running effects. The status query stops polling
   // once authorized, so this runs once per login session.
   const onAuthorizedEvent = useEffectEvent(onAuthorized)
+  const onRetryEvent = useEffectEvent(onRetry)
 
   useEffect(() => {
-    if (state !== 'authorized' || !session?.id) return
-    onAuthorizedEvent(status.data?.account_id ?? '')
-  }, [state, status.data?.account_id, session?.id])
+    if (state !== 'authorized' || !session?.id || accountID === '') return
+    onAuthorizedEvent(accountID)
+  }, [state, accountID, session?.id])
 
   // An expired code is the provider saying this QR is dead, so replacing it
   // costs the user nothing. Only the 115 flow refreshes automatically; a
@@ -170,8 +171,8 @@ function LoginContent({
     if (refreshedSessionId.current === session.id) return
     refreshedSessionId.current = session.id
     toast.info('二维码已过期，已刷新')
-    onRetry()
-  }, [config.refreshExpired, state, session?.id, onRetry])
+    onRetryEvent()
+  }, [config.refreshExpired, state, session?.id])
 
   let message = '请使用 115 手机客户端扫码'
   if (pending) {
@@ -190,6 +191,8 @@ function LoginContent({
     message = config.canceledMessage
   } else if (state === 'scanned') {
     message = '已扫码，请在手机上确认登录'
+  } else if (missingAccount) {
+    message = '登录已完成，但未返回账号信息，请重新获取二维码。'
   } else if (state === 'authorized') {
     message = '登录成功'
   } else if (retrying) {
@@ -202,9 +205,9 @@ function LoginContent({
         {pending ? (
           <Spinner className="size-8 text-muted-foreground" />
         ) : showQR ? (
-          session.provider === 'pan' ? (
+          config.qrImage ? (
             <img
-              src={session.qr_code}
+              src={session.qr_code_url}
               width={256}
               height={256}
               alt="登录二维码"
@@ -227,12 +230,22 @@ function LoginContent({
           <QrCodeIcon className="size-12 text-muted-foreground" />
         )}
       </div>
-      <p className="flex items-center gap-2 text-center text-sm text-muted-foreground">
+      <p
+        role={failedState ? 'alert' : undefined}
+        className={cn(
+          'flex items-center gap-2 text-center text-sm',
+          failedState ? 'text-destructive' : 'text-muted-foreground'
+        )}
+      >
         {state === 'scanned' ? <CheckCircle2Icon className="size-4 shrink-0 text-success" /> : null}
         {message}
       </p>
       {needsRetry && !pending ? (
-        <Button type="button" variant="outline" onClick={rateLimited ? () => void status.refetch() : onRetry}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={rateLimited ? () => void status.refetch() : onRetry}
+        >
           <RefreshCwIcon data-icon="inline-start" />
           {rateLimited ? '重试校验' : '重新获取二维码'}
         </Button>

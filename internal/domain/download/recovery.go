@@ -22,8 +22,10 @@ type Recovery struct {
 	CurrentHash       string             `json:"current_hash"`
 	ED2KURI           string             `json:"ed2k_uri,omitempty"`
 	Action            string             `json:"action,omitempty"`
+	SwitchPending     bool               `json:"switch_pending,omitempty"`
 	NextHash          string             `json:"next_hash,omitempty"`
 	RetryAt           time.Time          `json:"retry_at,omitempty"`
+	CancellingAt      time.Time          `json:"cancelling_at,omitempty"`
 	ObservedAt        time.Time          `json:"observed_at,omitempty"`
 	ProgressAt        time.Time          `json:"progress_at,omitempty"`
 	Progress          float64            `json:"progress"`
@@ -34,5 +36,7 @@ type Recovery struct {
 	Failures          int                `json:"failures,omitempty"`
 	RemovalStarted    bool               `json:"removal_started,omitempty"`
 	SubmissionStarted bool               `json:"submission_started,omitempty"`
-	Manual            bool               `json:"manual,omitempty"`
+	// Rejected submissions have no remote task owned by this workflow.
+	SubmissionRejected bool `json:"submission_rejected,omitempty"`
+	Manual             bool `json:"manual,omitempty"`
 }

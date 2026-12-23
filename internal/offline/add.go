@@ -14,6 +14,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/javdb"
+	"github.com/ppxb/miyabi/internal/pan"
 )
 
 // Add submits a download to the first mounted 115 account for legacy clients.
@@ -22,7 +23,7 @@ func (service *Service) Add(ctx context.Context, movieID, hash string) (domain.O
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
-	return service.AddForAccount(ctx, accountID, movieID, hash)
+	return service.AddForAccount(ctx, accountID, "", movieID, hash)
 }
 
 func (service *Service) defaultAccount(ctx context.Context) (string, error) {
@@ -38,10 +39,19 @@ func (service *Service) defaultAccount(ctx context.Context) (string, error) {
 	return "", domain.E(domain.KindInvalid, "没有已挂载的 115 账号", nil)
 }
 
-// AddForAccount validates and records a new offline download for the given 115
-// account's mounted directory.
-func (service *Service) AddForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
-	return service.addForAccount(ctx, accountID, movieID, hash)
+// AddForAccount validates and records a new offline download for the given
+// account directory, waiting for the remote submission to finish. Background
+// automation uses this when it needs the remote result immediately. An empty
+// directoryID targets the account's first mounted directory.
+func (service *Service) AddForAccount(ctx context.Context, accountID, directoryID, movieID, hash string) (domain.OfflineSubmission, error) {
+	return service.addForAccount(ctx, accountID, directoryID, movieID, hash, false)
+}
+
+// AcceptForAccount validates and records a new offline download in submitting
+// state, then wakes the sync worker to perform the remote submission in the
+// background. The returned task is immediately visible and cancellable.
+func (service *Service) AcceptForAccount(ctx context.Context, accountID, directoryID, movieID, hash string) (domain.OfflineSubmission, error) {
+	return service.addForAccount(ctx, accountID, directoryID, movieID, hash, true)
 }
 
 // resolveMagnet confirms the hash belongs to the movie and returns its code.
@@ -70,6 +80,8 @@ func (service *Service) resolveMagnet(ctx context.Context, movieID, hash string)
 	return "", "", ErrMagnetNotFound
 }
 
+const maxWarmers = 2
+
 // warmMetadata resolves a code's metadata in the background to populate the
 // shared scrape cache. Failures are ignored: the later scrape will retry.
 func (service *Service) warmMetadata(code string) {
@@ -77,22 +89,34 @@ func (service *Service) warmMetadata(code string) {
 		return
 	}
 	code = codeid.Normalize(code)
-	service.warmers.Add(1)
-	go func() {
-		defer service.warmers.Done()
+	service.warmMu.Lock()
+	defer service.warmMu.Unlock()
+	if code == "" || service.rootCtx.Err() != nil || service.warming[code] || len(service.warming) >= maxWarmers {
+		return
+	}
+	service.warming[code] = true
+	service.warmers.Go(func() {
+		defer func() {
+			service.warmMu.Lock()
+			delete(service.warming, code)
+			service.warmMu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(service.rootCtx, 60*time.Second)
 		defer cancel()
 		_, _ = service.metadata.Resolve(ctx, domain.MovieRef{Code: code})
-	}()
+	})
 }
 
-func (service *Service) addForAccount(ctx context.Context, accountID, movieID, hash string) (domain.OfflineSubmission, error) {
+func (service *Service) addForAccount(ctx context.Context, accountID, directoryID, movieID, hash string, deferSubmit bool) (domain.OfflineSubmission, error) {
 	hash = strings.ToLower(hash)
+	if parsed, ok := pan.MagnetHash(magnetPrefix + hash); !ok || parsed != hash {
+		return domain.OfflineSubmission{}, submissionRejection{domain.E(domain.KindInvalid, "不是有效的磁力链", nil)}
+	}
 	code, javdbID, err := service.resolveMagnet(ctx, movieID, hash)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
-	return service.submitForAccount(ctx, accountID, code, javdbID, hash, "")
+	return service.submitForAccount(ctx, accountID, directoryID, code, javdbID, hash, "", deferSubmit)
 }
 
 func (service *Service) AddED2K(ctx context.Context, movieID, resourceID string, page int) (domain.OfflineSubmission, error) {
@@ -100,6 +124,9 @@ func (service *Service) AddED2K(ctx context.Context, movieID, resourceID string,
 }
 
 func (service *Service) AddED2KForAccount(ctx context.Context, accountID, movieID, resourceID string, page int) (domain.OfflineSubmission, error) {
+	return service.AcceptED2K(ctx, accountID, "", movieID, resourceID, page)
+}
+func (service *Service) AcceptED2K(ctx context.Context, accountID, directoryID, movieID, resourceID string, page int) (domain.OfflineSubmission, error) {
 	resources, err := service.catalogue.ED2KResources(ctx, movieID, page)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
@@ -116,7 +143,7 @@ func (service *Service) AddED2KForAccount(ctx context.Context, accountID, movieI
 			if err != nil {
 				return domain.OfflineSubmission{}, err
 			}
-			return service.submitForAccount(ctx, accountID, codeid.Normalize(code), movieID, resource.ID, ed2kDownloadURI(resource))
+			return service.submitForAccount(ctx, accountID, directoryID, codeid.Normalize(code), movieID, resource.ID, ed2kDownloadURI(resource), false)
 		}
 	}
 	return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "ED2K 资源已变化，请刷新后重试", nil)
@@ -133,7 +160,7 @@ func ed2kDownloadURI(resource domain.ED2KResource) string {
 	return strings.Join(parts, "|")
 }
 
-func (service *Service) submitForAccount(ctx context.Context, accountID, code, javdbID, hash, ed2kURI string) (domain.OfflineSubmission, error) {
+func (service *Service) submitForAccount(ctx context.Context, accountID, directoryID, code, javdbID, hash, ed2kURI string, deferSubmit bool) (domain.OfflineSubmission, error) {
 	_, prefs, err := service.config(ctx)
 	if err != nil {
 		return domain.OfflineSubmission{}, err
@@ -142,12 +169,22 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	if accountID == "" {
 		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "请选择网盘账号", nil)
 	}
-	source, ok, err := service.drive.Mount(ctx, accountID)
+	var source domain.LibrarySource
+	var ok bool
+	if directoryID == "" {
+		source, ok, err = service.drive.Mount(ctx, accountID)
+	} else {
+		source, ok, err = service.drive.MountFor(ctx, accountID, directoryID)
+	}
 	if err != nil {
 		return domain.OfflineSubmission{}, err
 	}
 	if !ok {
-		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "所选网盘账号未挂载媒体目录", nil)
+		message := "所选网盘账号未挂载媒体目录"
+		if directoryID != "" {
+			message = "所选媒体目录未挂载或已被移除"
+		}
+		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, message, nil)
 	}
 	if ed2kURI != "" && source.Provider != "" && source.Provider != drive.Provider115 {
 		return domain.OfflineSubmission{}, domain.E(domain.KindInvalid, "ED2K 离线下载需要 115 账号", nil)
@@ -165,11 +202,13 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	defer unlock()
 
 	existing, err := service.database.OfflineDownload.Query().Where(
-		offlinedownload.AccountIDEQ(source.AccountID), candidateHash(hash),
-		offlinedownload.StatusEQ(offlinedownload.StatusRunning)).First(ctx)
+		offlinedownload.AccountIDEQ(source.AccountID), candidateHash(hash), activeDownload()).First(ctx)
 	if err == nil {
 		if existing.DirectoryID != directory.ID {
 			return domain.OfflineSubmission{}, domain.E(domain.KindConflict, "该资源正在下载到另一个目录，请先在 115 中处理该任务", nil)
+		}
+		if existing.Status == offlinedownload.StatusFailed {
+			return domain.OfflineSubmission{}, domain.E(domain.KindConflict, "上次提交结果未确认，请先在网盘中核对并取消原任务", nil)
 		}
 		return service.submission(ctx, existing, &source)
 	}
@@ -196,6 +235,18 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	if err := ctx.Err(); err != nil {
 		return domain.OfflineSubmission{}, err
 	}
+	if deferSubmit {
+		state := &download.Recovery{Preferences: prefs, CurrentHash: hash, Action: actionSubmit,
+			Attempts: []download.Attempt{{Hash: hash, StartedAt: service.now()}}}
+		created, err := service.createRecord(ctx, code, javdbID, hash, source, state)
+		if err != nil {
+			return domain.OfflineSubmission{}, fmt.Errorf("record offline download: %w", err)
+		}
+		service.tasks.NotifyOfflineChanged()
+		service.wakeSync()
+		return service.submission(ctx, created, &source)
+	}
+
 	done, ok := service.drive.StartWork()
 	if !ok {
 		return domain.OfflineSubmission{}, context.Canceled
@@ -205,34 +256,21 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 	// Once a remote mutation starts, finish recording it even if the tab closes.
 	submitContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.submitTimeout)
 	defer cancel()
-	state := &download.Recovery{Preferences: prefs, CurrentHash: hash, Action: actionSubmit, SubmissionStarted: true,
-		ED2KURI: ed2kURI, Attempts: []download.Attempt{{Hash: hash, StartedAt: service.now()}}}
-	infoHash := hash
-	if ed2kURI != "" {
-		infoHash = ""
-	}
-	var created *ent.OfflineDownload
-	if err := sess.Commit(submitContext, func(tx *ent.Tx) error {
-		var err error
-		created, err = tx.OfflineDownload.Create().
-			SetCode(code).SetJavdbID(javdbID).SetHash(hash).SetInfoHash(infoHash).SetRecovery(state).
-			SetAccountID(source.AccountID).SetDirectoryID(directory.ID).
-			Save(submitContext)
-		return err
-	}); err != nil {
+	state := &download.Recovery{Preferences: prefs, CurrentHash: hash, Action: actionSubmit, SubmissionStarted: true, ED2KURI: ed2kURI,
+		Attempts: []download.Attempt{{Hash: hash, StartedAt: service.now()}}}
+	created, err := service.createRecord(submitContext, code, javdbID, hash, source, state)
+	if err != nil {
 		return domain.OfflineSubmission{}, fmt.Errorf("record offline download: %w", err)
 	}
 	remote, err := service.submit(submitContext, sess, hash, ed2kURI, nil)
 	if err != nil {
+		// This is the first request, so a refusal leaves nothing to reconcile.
+		state.SubmissionStarted = !isSubmissionRejection(err)
 		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, fmt.Errorf("submit offline download: %w", err))
 	}
-	if err := service.recordSubmission(submitContext, sess, created, state, remote); err != nil {
+	if err := service.recordSubmission(submitContext, created, state, remote); err != nil {
 		return domain.OfflineSubmission{}, service.deferAction(submitContext, created, state, err)
 	}
-
-	// Prewarm the metadata cache only after a successful submission, so failed
-	// attempts do not trigger a wasted metadata scrape.
-	service.warmMetadata(code)
 	service.tasks.NotifyOfflineChanged()
 	service.wakeSync()
 	created, err = service.database.OfflineDownload.Get(submitContext, created.ID)
@@ -240,4 +278,23 @@ func (service *Service) submitForAccount(ctx context.Context, accountID, code, j
 		return domain.OfflineSubmission{}, err
 	}
 	return service.submission(submitContext, created, &source)
+}
+
+// createRecord stores a new offline download transactionally. The caller
+// persists the recovery state that governs any later remote submission.
+func (service *Service) createRecord(ctx context.Context, code, javdbID, hash string, source domain.LibrarySource, state *download.Recovery) (*ent.OfflineDownload, error) {
+	infoHash := hash
+	if state.ED2KURI != "" {
+		infoHash = ""
+	}
+	var created *ent.OfflineDownload
+	err := service.drive.Commit(ctx, func(tx *ent.Tx) error {
+		var err error
+		created, err = tx.OfflineDownload.Create().
+			SetCode(code).SetJavdbID(javdbID).SetHash(hash).SetInfoHash(infoHash).SetRecovery(state).
+			SetAccountID(source.AccountID).SetDirectoryID(source.Directory.ID).
+			Save(ctx)
+		return err
+	})
+	return created, err
 }

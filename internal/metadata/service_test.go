@@ -18,13 +18,16 @@ import (
 )
 
 type sourceStub struct {
-	id    string
-	calls atomic.Int32
-	fetch func(context.Context, string) (domain.MovieMetadata, error)
+	id       string
+	calls    atomic.Int32
+	supports func(string) bool
+	fetch    func(context.Context, string) (domain.MovieMetadata, error)
 }
 
-func (s *sourceStub) ID() string         { return s.id }
-func (*sourceStub) Supports(string) bool { return true }
+func (s *sourceStub) ID() string { return s.id }
+func (s *sourceStub) Supports(code string) bool {
+	return s.supports == nil || s.supports(code)
+}
 func (s *sourceStub) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	s.calls.Add(1)
 	return s.fetch(ctx, ref.Code)
@@ -38,6 +41,10 @@ func sourcePolicy(id string) SourcePolicy {
 	case "fanza":
 		p := DefaultSourcePolicy()
 		p.Order, p.Supplemental = -3, false
+		return p
+	case "fc2", "onepondo", "caribbeancom":
+		p := DefaultSourcePolicy()
+		p.Official = true
 		return p
 	case "avwho":
 		p := DefaultSourcePolicy()
@@ -60,6 +67,45 @@ func sourcePolicy(id string) SourcePolicy {
 }
 func fixture(provider, code, title string) domain.MovieMetadata {
 	return domain.MovieMetadata{Detail: domain.MovieDetail{Movie: domain.Movie{Code: code, Title: title, Sources: []domain.SourceID{{Provider: provider, ID: code}}}}}
+}
+
+func TestJavDBDetailReplacesAnonymousMissAndReusesConfirmedMetadata(t *testing.T) {
+	source := &sourceStub{id: "javdb", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return fixture("javdb", code, "Found"), nil
+	}}
+	s := newTestService(t, source)
+	ctx := t.Context()
+	s.db.MetadataCache.Create().SetProvider("javdb").SetCode("ABP-123").SetExpiresAt(time.Now().Add(time.Hour)).ExecX(ctx)
+	for _, search := range []bool{true, false} {
+		result, err := s.Resolve(ctx, domain.MovieRef{Code: "ABP-123", SearchJavDB: search})
+		if err != nil || result.Detail.Title != "Found" || source.calls.Load() != 1 {
+			t.Fatalf("search=%v calls=%d result=%+v err=%v", search, source.calls.Load(), result, err)
+		}
+	}
+}
+
+func TestExplicitJavDBIDOverridesDifferentCachedID(t *testing.T) {
+	source := &sourceStub{id: "javdb", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		result := fixture("javdb", code, "Confirmed")
+		result.Detail.ID = "current"
+		result.Detail.Sources[0].ID = "current"
+		return result, nil
+	}}
+	s := newTestService(t, source)
+	ctx := t.Context()
+	for i, code := range []string{"ABP-123", "ABP-124"} {
+		previous := fixture("javdb", code, "Previous")
+		previous.Detail.ID = "old"
+		s.db.MetadataCache.Create().SetProvider("javdb").SetCode(code).SetResult(&previous).SetExpiresAt(time.Now().Add(time.Hour)).ExecX(ctx)
+		var prefetched *layerCache
+		if i == 0 {
+			prefetched = s.prefetchLayer(ctx, []string{code}, false, "")
+		}
+		got, err := s.fetch(ctx, source, domain.MovieRef{Code: code, JavdbID: "current"}, prefetched)
+		if err != nil || got.Detail.ID != "current" {
+			t.Fatalf("code=%s id=%s err=%v", code, got.Detail.ID, err)
+		}
+	}
 }
 
 func TestRefreshBypassesSuccessfulAndMissingSourceCaches(t *testing.T) {
@@ -248,11 +294,11 @@ func TestPrefetchLayerLoadsEveryProviderAndSkipsRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	prefetched := s.prefetchLayer(t.Context(), []string{"ABP-123"}, false)
-	if len(prefetched) != 2 || prefetched["fanza:ABP-123"] == nil || prefetched["javdb:ABP-123"] == nil {
+	prefetched := s.prefetchLayer(t.Context(), []string{"ABP-123"}, false, "")
+	if len(prefetched.rows) != 2 || prefetched.rows["fanza:ABP-123"] == nil || prefetched.rows["javdb:ABP-123"] == nil {
 		t.Fatalf("prefetched = %v, want both providers", prefetched)
 	}
-	if got := s.prefetchLayer(t.Context(), []string{"ABP-123"}, true); got != nil {
+	if got := s.prefetchLayer(t.Context(), []string{"ABP-123"}, true, ""); got != nil {
 		t.Fatalf("refresh prefetched %v, want nil", got)
 	}
 }
@@ -273,7 +319,7 @@ func TestResolveLayerUsesPrefetchedCache(t *testing.T) {
 		prefetched := map[string]*ent.MetadataCache{
 			"fanza:ABP-123": {Provider: "fanza", Code: "ABP-123", Result: &cached, ExpiresAt: time.Now().Add(time.Hour)},
 		}
-		got, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, prefetched)
+		got, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, &layerCache{rows: prefetched})
 		if err != nil || got.Detail.Title != "cached title" {
 			t.Fatalf("result = %+v, err = %v", got, err)
 		}
@@ -288,11 +334,31 @@ func TestResolveLayerUsesPrefetchedCache(t *testing.T) {
 		prefetched := map[string]*ent.MetadataCache{
 			"fanza:ABP-123": {Provider: "fanza", Code: "ABP-123", ExpiresAt: time.Now().Add(time.Hour)},
 		}
-		if _, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, prefetched); !errors.Is(err, ErrNotFound) {
+		if _, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, &layerCache{rows: prefetched}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("err = %v, want ErrNotFound", err)
 		}
 		if src.calls.Load() != 0 {
 			t.Fatalf("source calls = %d, want 0", src.calls.Load())
+		}
+	})
+
+	t.Run("same-layer timeout", func(t *testing.T) {
+		src := &sourceStub{id: "javdb", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+			return domain.MovieMetadata{}, context.DeadlineExceeded
+		}}
+		s := newTestService(t, src)
+		const code, other = "050826-001", "PONDO-050826-001"
+		cached := fixture(src.id, code, "cached title")
+		ref := domain.MovieRef{Code: code, JavdbID: code}
+		cached.Detail.ID = ref.JavdbID
+		prefetched := map[string]*ent.MetadataCache{
+			"javdb:" + code: {Provider: src.id, Code: code, Result: &cached, ExpiresAt: time.Now().Add(time.Hour)},
+		}
+		for _, codes := range [][]string{{code, other}, {other, code}} {
+			got, err := s.resolveLayer(t.Context(), src, ref, codes, &layerCache{rows: prefetched})
+			if err != nil || got.Detail.Code != code {
+				t.Fatalf("same-layer match lost for %v: %v", codes, err)
+			}
 		}
 	})
 
@@ -303,7 +369,7 @@ func TestResolveLayerUsesPrefetchedCache(t *testing.T) {
 		prefetched := map[string]*ent.MetadataCache{
 			"fanza:ABP-123": {Provider: "fanza", Code: "ABP-123", Result: &stale, ExpiresAt: time.Now().Add(-time.Minute)},
 		}
-		got, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, prefetched)
+		got, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, &layerCache{rows: prefetched})
 		if err != nil || got.Detail.Title != "fresh title" {
 			t.Fatalf("result = %+v, err = %v", got, err)
 		}
@@ -320,7 +386,7 @@ func TestResolveLayerUsesPrefetchedCache(t *testing.T) {
 			"fanza:ABP-123": {Provider: "fanza", Code: "ABP-123", Result: &cached, ExpiresAt: time.Now().Add(time.Hour)},
 		}
 		s.Close()
-		if _, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, prefetched); !errors.Is(err, context.Canceled) {
+		if _, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, &layerCache{rows: prefetched}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		if src.calls.Load() != 0 {
@@ -478,7 +544,7 @@ func TestKnownJavDBIDCanRecoverFromCachedSearchMiss(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		m, err := s.Fallback(t.Context(), domain.MovieRef{Code: "ABP-123", JavDBID: "known"})
+		m, err := s.Fallback(t.Context(), domain.MovieRef{Code: "ABP-123", JavdbID: "known"})
 		if err != nil || m.Detail.ID != "known" {
 			t.Fatalf("cached search miss blocked ID lookup: %+v %v", m, err)
 		}
@@ -499,7 +565,7 @@ func TestKnownJavDBIDDoesNotResolveUnlinkedSameNumber(t *testing.T) {
 		return m, nil
 	}
 	s := newTestService(t, source)
-	ref := domain.MovieRef{Code: "ABF-027", JavDBID: "known", Refresh: true}
+	ref := domain.MovieRef{Code: "ABF-027", JavdbID: "known", Refresh: true}
 	legacy := completeFixture("javdb", ref.Code)
 	legacy.Detail.ID, legacy.Detail.Sources[0].ID = "legacy", "legacy"
 	s.db.MetadataCache.Create().SetProvider("javdb").SetCode(ref.Code).
@@ -588,6 +654,212 @@ func TestResolveDropsMalePerformersWithoutAvwho(t *testing.T) {
 	}
 	if len(m.Detail.Actors) != 1 || m.Detail.Actors[0].Name != "松永さな" {
 		t.Fatalf("actors = %+v, want only the actress", m.Detail.Actors)
+	}
+}
+
+func TestResolveCountsOnlyApplicableCatalogues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		miss error
+		want domain.Kind
+	}{
+		{"anonymous JavDB", ErrNotApplicable, domain.KindUpstream},
+		{"empty JavDB search", ErrNotFound, domain.KindNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fanza := &sourceStub{id: "fanza", supports: func(string) bool { return false }}
+			javdb := &sourceStub{id: "javdb", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+				return domain.MovieMetadata{}, tc.miss
+			}}
+			community := &sourceStub{id: "fc2db", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+				return domain.MovieMetadata{}, context.DeadlineExceeded
+			}}
+			s := newTestService(t, fanza, javdb, community)
+			_, err := s.Resolve(t.Context(), domain.MovieRef{Code: "FC2-PPV-5012219", SearchJavDB: tc.miss == ErrNotFound})
+			_, retry := domain.RetryDelay(err)
+			if domain.KindOf(err) != tc.want || retry != (tc.want == domain.KindUpstream) || fanza.calls.Load() != 0 {
+				t.Fatalf("err=%v retry=%v FANZA calls=%d", err, retry, fanza.calls.Load())
+			}
+		})
+	}
+}
+
+func TestResolveStudioFailureCanUseSameIdentity(t *testing.T) {
+	studio := &sourceStub{id: "fc2", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, context.DeadlineExceeded
+	}}
+	javdb := &sourceStub{id: "javdb", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, ErrNotFound
+	}}
+	community := &sourceStub{id: "fc2db", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		if code == "FC2-PPV-5012219" {
+			return domain.MovieMetadata{}, ErrNotFound
+		}
+		return fixture("fc2db", code, "same identity"), nil
+	}}
+	s := newTestService(t, studio, javdb, community)
+	_, err := s.Resolve(t.Context(), domain.MovieRef{Code: "FC2-PPV-5012219", SearchJavDB: true})
+	if !domain.IsKind(err, domain.KindUpstream) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a catalogue miss hid the studio outage: %v", err)
+	}
+	got, err := s.Resolve(t.Context(), domain.MovieRef{Code: "FC2-PPV-4810350", SearchJavDB: true})
+	if err != nil || got.Detail.Code != "FC2-PPV-4810350" {
+		t.Fatalf("same-layer match lost: code=%q err=%v", got.Detail.Code, err)
+	}
+}
+
+func TestResolveWaitsForStudioAfterCommunityFieldsComplete(t *testing.T) {
+	started := make(chan struct{})
+	studio := &sourceStub{id: "fc2", fetch: func(ctx context.Context, code string) (domain.MovieMetadata, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return domain.MovieMetadata{}, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+			return fixture("fc2", code, "official title"), nil
+		}
+	}}
+	community := &sourceStub{id: "fc2db", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-started
+		return completeFixture("fc2db", code), nil
+	}}
+	javdb := &sourceStub{id: "javdb", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, ErrNotFound
+	}}
+	s := newTestService(t, javdb, studio, community)
+	got, err := s.Resolve(t.Context(), domain.MovieRef{Code: "FC2-PPV-5012219", SearchJavDB: true})
+	if err != nil || got.Detail.Title != "official title" || len(got.Detail.Sources) != 2 {
+		t.Fatalf("studio result was abandoned: sources=%v err=%v", got.Detail.Sources, err)
+	}
+}
+
+func TestCompleteStudioResultPreservesEarlierConflict(t *testing.T) {
+	conflict := domain.E(domain.KindConflict, "同层候选无法唯一匹配影片", nil)
+	reported := make(chan struct{})
+	community := &sourceStub{id: "fc2db", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		close(reported)
+		return domain.MovieMetadata{}, conflict
+	}}
+	studio := &sourceStub{id: "fc2", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-reported
+		return completeFixture("fc2", code), nil
+	}}
+	s := newTestService(t, community, studio)
+	_, err := s.Resolve(t.Context(), domain.MovieRef{Code: "FC2-PPV-5012219"})
+	if !errors.Is(err, conflict) {
+		t.Fatalf("early completion hid the identity conflict: %v", err)
+	}
+}
+
+func TestCanceledResolveWithoutEligibleSources(t *testing.T) {
+	s := newTestService(t, &sourceStub{id: "fanza", supports: func(string) bool { return false }})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, code := range []string{"", "HEYZO-4003"} {
+		if _, err := s.Resolve(ctx, domain.MovieRef{Code: code}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled lookup for %q returned %v", code, err)
+		}
+	}
+}
+
+func TestStudioOutageStopsWeakerMatchesAndRetainsRetry(t *testing.T) {
+	const retryAfter = 2 * suppCooldownDuration
+	studio := &sourceStub{id: "onepondo", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, &domain.RetryError{Cause: context.DeadlineExceeded, After: retryAfter}
+	}}
+	s := newTestService(t, studio)
+	if s.slotsFor(studio) != s.suppSlots {
+		t.Fatal("studio occupied a primary slot")
+	}
+	for i := range suppFailureThreshold + 1 {
+		_, err := s.Resolve(t.Context(), domain.MovieRef{Code: "1PONDO-050826-001"})
+		wait, retry := domain.RetryDelay(err)
+		if domain.KindOf(err) != domain.KindUpstream || !retry {
+			t.Fatalf("attempt %d: err=%v retry=%v", i, err, retry)
+		}
+		if i < suppFailureThreshold && (!errors.Is(err, context.DeadlineExceeded) || int(studio.calls.Load()) != i+1) {
+			t.Fatalf("lost cause or tried a weaker identity: %v, calls=%d", err, studio.calls.Load())
+		}
+		if i == suppFailureThreshold && (!errors.Is(err, errSourceCooldown) || wait <= suppCooldownDuration || studio.calls.Load() != suppFailureThreshold) {
+			t.Fatalf("cooldown not respected: %v, wait=%v calls=%d", err, wait, studio.calls.Load())
+		}
+	}
+}
+
+func TestCommunityOutageStillAllowsStudioPrefixFallback(t *testing.T) {
+	community := &sourceStub{id: "avwho", fetch: func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, context.DeadlineExceeded
+	}}
+	studio := &sourceStub{id: "caribbeancom", supports: func(code string) bool { return code == "121626-001" },
+		fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+			return fixture("caribbeancom", code, "confirmed by studio"), nil
+		}}
+	s := newTestService(t, community, studio)
+	got, err := s.Resolve(t.Context(), domain.MovieRef{Code: "CARIB-121626-001"})
+	if err != nil || got.Detail.Code != "121626-001" || studio.calls.Load() != 1 || community.calls.Load() != 1 {
+		t.Fatalf("err=%v studio=%d community=%d", err, studio.calls.Load(), community.calls.Load())
+	}
+}
+
+func TestSameLayerIdentityConflictSurvivesAggregation(t *testing.T) {
+	community := &sourceStub{id: "avwho", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		if code == "1PONDO-050826-001" {
+			return domain.MovieMetadata{}, ErrNotFound
+		}
+		return fixture("avwho", code, "ambiguous"), nil
+	}}
+	s := newTestService(t, community)
+	_, err := s.Resolve(t.Context(), domain.MovieRef{Code: "1PONDO-050826-001"})
+	if domain.KindOf(err) != domain.KindConflict {
+		t.Fatalf("expected ambiguous candidates to conflict, got %v", err)
+	}
+}
+
+func TestDistinctOfficialCataloguesConflictOnSharedBareCode(t *testing.T) {
+	caribbean := &sourceStub{id: "caribbeancom", supports: func(code string) bool { return code == "120526-001" },
+		fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+			return fixture("caribbeancom", code, "caribbean title"), nil
+		}}
+	onepondo := &sourceStub{id: "onepondo", supports: func(code string) bool { return code == "120526-001" },
+		fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+			return fixture("onepondo", code, "onepondo title"), nil
+		}}
+	s := newTestService(t, caribbean, onepondo)
+	got, err := s.Resolve(t.Context(), domain.MovieRef{Code: "120526-001"})
+	if domain.KindOf(err) != domain.KindConflict || len(got.Detail.Sources) != 0 {
+		t.Fatalf("different official movies merged: sources=%v err=%v", got.Detail.Sources, err)
+	}
+	// One studio missing the code is not a conflict.
+	onepondo.fetch = func(context.Context, string) (domain.MovieMetadata, error) {
+		return domain.MovieMetadata{}, ErrNotFound
+	}
+	got, err = s.Resolve(t.Context(), domain.MovieRef{Code: "120526-001", Refresh: true})
+	if err != nil || got.Detail.Title != "caribbean title" || len(got.Detail.Sources) != 1 || got.Detail.Sources[0].Provider != "caribbeancom" {
+		t.Fatalf("single studio confirmation rejected: %+v %v", got.Detail, err)
+	}
+}
+
+func TestOfficialPrefixDisambiguatesSharedBareCode(t *testing.T) {
+	caribbean := &sourceStub{id: "caribbeancom", supports: func(code string) bool {
+		return code == "CARIB-120526-001" || code == "120526-001"
+	}, fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return fixture("caribbeancom", code, "caribbean title"), nil
+	}}
+	onepondo := &sourceStub{id: "onepondo", supports: func(code string) bool {
+		return code == "1PONDO-120526-001" || code == "120526-001"
+	}, fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return fixture("onepondo", code, "onepondo title"), nil
+	}}
+	s := newTestService(t, caribbean, onepondo)
+	for _, tc := range []struct{ code, provider, title string }{
+		{"CARIB-120526-001", "caribbeancom", "caribbean title"},
+		{"1PONDO-120526-001", "onepondo", "onepondo title"},
+	} {
+		got, err := s.Resolve(t.Context(), domain.MovieRef{Code: tc.code})
+		if err != nil || got.Detail.Code != tc.code || got.Detail.Title != tc.title ||
+			len(got.Detail.Sources) != 1 || got.Detail.Sources[0].Provider != tc.provider {
+			t.Fatalf("%s routed incorrectly: %+v %v", tc.code, got.Detail, err)
+		}
 	}
 }
 
@@ -766,8 +1038,9 @@ func TestResolveWithoutJavDBMergesInPriorityOrderAndPersistsCache(t *testing.T) 
 
 func TestConcurrentQueriesShareOneFetchAndCallerCancellation(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	var startOnce sync.Once
 	source := &sourceStub{id: "fixture", fetch: func(ctx context.Context, code string) (domain.MovieMetadata, error) {
-		close(started)
+		startOnce.Do(func() { close(started) })
 		select {
 		case <-release:
 			return fixture("fixture", code, "Title"), nil
@@ -787,6 +1060,26 @@ func TestConcurrentQueriesShareOneFetchAndCallerCancellation(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+	// Wait until at least one concurrent caller has joined the shared inflight fetch
+	// before cancelling the first caller; otherwise cancelling the sole waiter legitimately aborts the fetch.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.RLock()
+		waiters := 0
+		for _, call := range s.flights {
+			if call.waiters > waiters {
+				waiters = call.waiters
+			}
+		}
+		s.mu.RUnlock()
+		if waiters > 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for concurrent callers to join inflight fetch")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
@@ -850,5 +1143,212 @@ func TestConfirmedMissIsCachedAndSourceSettingsValidate(t *testing.T) {
 	}
 	if err := s.UpdateSettings(t.Context(), []domain.SourceToggle{{ID: "unknown", Enabled: true}}); err == nil {
 		t.Fatal("unknown source accepted")
+	}
+}
+
+type headerSourceStub struct {
+	sourceStub
+	media      domain.Media
+	complete   bool
+	err        error
+	calls      int
+	mediaCalls int
+}
+
+func (s *headerSourceStub) MediaHeader(context.Context, string) (domain.Media, bool, error) {
+	s.calls++
+	return s.media, s.complete, s.err
+}
+
+func (s *headerSourceStub) Media(context.Context, string) (domain.Media, error) {
+	s.mediaCalls++
+	return domain.Media{Body: []byte("full")}, nil
+}
+
+type fullSourceStub struct{ sourceStub }
+
+func (*fullSourceStub) Media(context.Context, string) (domain.Media, error) {
+	return domain.Media{Body: []byte("full")}, nil
+}
+
+func TestImageHeaderUsesPrefixCapableSources(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, media: domain.Media{Body: []byte("prefix")}}
+	service := newTestService(t, streaming)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || complete || string(media.Body) != "prefix" || streaming.calls != 1 || streaming.mediaCalls != 0 {
+		t.Fatalf("header = %q complete=%v calls=%d mediaCalls=%d err=%v", media.Body, complete, streaming.calls, streaming.mediaCalls, err)
+	}
+}
+
+// Sources without prefix support keep the old full-download behavior.
+func TestImageHeaderFallsBackToFullImage(t *testing.T) {
+	full := &fullSourceStub{sourceStub{id: "official"}}
+	service := newTestService(t, full)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || !complete || string(media.Body) != "full" {
+		t.Fatalf("fallback = %q complete=%v err=%v", media.Body, complete, err)
+	}
+}
+
+// A refused range request must not drop a candidate the plain download can serve.
+func TestImageHeaderFallsBackWhenProbingFails(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, err: errors.New("range rejected")}
+	service := newTestService(t, streaming)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || !complete || string(media.Body) != "full" || streaming.mediaCalls != 1 {
+		t.Fatalf("fallback = %q complete=%v mediaCalls=%d err=%v", media.Body, complete, streaming.mediaCalls, err)
+	}
+}
+
+func TestImageHeaderKeepsNotFoundWithoutRedownload(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, err: ErrNotFound}
+	service := newTestService(t, streaming)
+	_, _, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if !errors.Is(err, ErrNotFound) || streaming.mediaCalls != 0 {
+		t.Fatalf("err = %v, mediaCalls = %d", err, streaming.mediaCalls)
+	}
+}
+
+func TestAbandonedSupplementalCancelsUnderlyingFetchAndFreesSlot(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	official := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-started
+		return completeFixture("fanza", code), nil
+	}}
+	catalogue := &sourceStub{id: "javdb", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		<-started
+		return completeFixture("javdb", code), nil
+	}}
+	slow := &sourceStub{id: "slow", fetch: func(ctx context.Context, _ string) (domain.MovieMetadata, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return domain.MovieMetadata{}, ctx.Err()
+	}}
+
+	s := newTestService(t, official, catalogue, slow)
+	if _, err := s.Resolve(t.Context(), domain.MovieRef{Code: "ABP-123"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("abandoned supplemental fetch did not cancel its underlying context")
+	}
+}
+
+func TestAuthoritativeSourceNotStarvedByBlockedSupplementalSlots(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	var sources []Source
+	for i := range suppSlotCapacity + 2 {
+		id := "supp-" + string(rune('a'+i))
+		sources = append(sources, &sourceStub{id: id, fetch: func(ctx context.Context, _ string) (domain.MovieMetadata, error) {
+			select {
+			case <-release:
+				return domain.MovieMetadata{}, ErrNotFound
+			case <-ctx.Done():
+				return domain.MovieMetadata{}, ctx.Err()
+			}
+		}})
+	}
+	official := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return completeFixture("fanza", code), nil
+	}}
+	sources = append(sources, official)
+
+	s := newTestService(t, sources...)
+	// Saturate all supplemental slots with background calls.
+	for i := range suppSlotCapacity {
+		go func(code string) {
+			_, _ = s.fetch(t.Context(), sources[i], domain.MovieRef{Code: code}, nil)
+		}("XYZ-00" + string(rune('1'+i)))
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(s.suppSlots) < suppSlotCapacity && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(s.suppSlots) < suppSlotCapacity {
+		t.Fatalf("supplemental slots not saturated: %d/%d", len(s.suppSlots), suppSlotCapacity)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got, err := s.fetch(ctx, official, domain.MovieRef{Code: "ABP-123"}, nil)
+	if err != nil || got.Detail.Title != "fanza title" {
+		t.Fatalf("authoritative fetch starved: got=%+v err=%v", got, err)
+	}
+}
+
+func TestSupplementalCircuitBreakerCooldownAndRefreshBypass(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	supp := &sourceStub{id: "flaky", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		if fail.Load() {
+			return domain.MovieMetadata{}, errors.New("upstream 503")
+		}
+		return fixture("flaky", code, "Recovered title"), nil
+	}}
+	s := newTestService(t, supp)
+	for i := range suppFailureThreshold {
+		code := "ABP-00" + string(rune('1'+i))
+		if _, err := s.Resolve(t.Context(), domain.MovieRef{Code: code}); err == nil {
+			t.Fatalf("attempt %d unexpectedly succeeded", i+1)
+		}
+	}
+	if supp.calls.Load() != suppFailureThreshold {
+		t.Fatalf("calls = %d, want %d", supp.calls.Load(), suppFailureThreshold)
+	}
+	// Next normal resolve must skip the cooled-down supplemental source.
+	if _, err := s.Resolve(t.Context(), domain.MovieRef{Code: "ABP-009"}); err == nil {
+		t.Fatal("expected upstream error while in cooldown")
+	}
+	if supp.calls.Load() != suppFailureThreshold {
+		t.Fatalf("cooled-down source was still queried: calls=%d", supp.calls.Load())
+	}
+	// Explicit refresh bypasses cooldown and resets health on success.
+	fail.Store(false)
+	got, err := s.Resolve(t.Context(), domain.MovieRef{Code: "ABP-009", Refresh: true})
+	if err != nil || got.Detail.Title != "Recovered title" {
+		t.Fatalf("refresh did not recover source: got=%+v err=%v", got, err)
+	}
+	if s.inCooldown("flaky") {
+		t.Fatal("source remained in cooldown after successful refresh")
+	}
+}
+
+func TestPrefetchedMissSkipsRedundantCacheLookup(t *testing.T) {
+	src := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return fixture("fanza", code, "Live title"), nil
+	}}
+	s := newTestService(t, src)
+	// Seed a DB row that is intentionally absent from the caller's prefetched map.
+	cached := fixture("fanza", "ABP-123", "DB title")
+	if err := s.db.MetadataCache.Create().SetProvider("fanza").SetCode("ABP-123").
+		SetResult(&cached).SetExpiresAt(time.Now().Add(time.Hour)).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	emptyPrefetch := map[string]*ent.MetadataCache{}
+	got, err := s.resolveLayer(t.Context(), src, domain.MovieRef{Code: "ABP-123"}, []string{"ABP-123"}, &layerCache{rows: emptyPrefetch})
+	if err != nil || got.Detail.Title != "Live title" || src.calls.Load() != 1 {
+		t.Fatalf("expected prefetch miss to skip redundant DB lookup: got=%+v calls=%d err=%v", got, src.calls.Load(), err)
+	}
+}
+
+func TestPrefetchedMissRechecksAfterConcurrentCommit(t *testing.T) {
+	src := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return fixture("fanza", code, "Title"), nil
+	}}
+	s := newTestService(t, src)
+	ref := domain.MovieRef{Code: "ABP-123"}
+	cache := s.prefetchLayer(t.Context(), []string{ref.Code}, false, "")
+	for range 2 {
+		if _, err := s.fetch(t.Context(), src, ref, cache); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if src.calls.Load() != 1 {
+		t.Fatal("replayed a lookup after its cache row was committed")
 	}
 }

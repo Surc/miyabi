@@ -34,8 +34,8 @@ func NewMagnetSource(client *Client) *MagnetSource { return &MagnetSource{client
 func (*MagnetSource) Name() string { return domain.MagnetSourceJavDB }
 
 func (s *MagnetSource) Find(ctx context.Context, ref domain.MovieRef) ([]domain.Magnet, error) {
-	if strings.TrimSpace(ref.JavDBID) == "" {
+	if strings.TrimSpace(ref.JavdbID) == "" {
 		return nil, magnet.ErrSkipped
 	}
-	return s.client.Magnets(ctx, ref.JavDBID)
+	return s.client.Magnets(ctx, ref.JavdbID)
 }

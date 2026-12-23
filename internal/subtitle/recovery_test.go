@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ppxb/miyabi/internal/atomicfile"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/export"
@@ -180,7 +181,7 @@ func TestSubtitleRecoveryResyncsInstalledFileBeforeRemovingIntent(t *testing.T) 
 		if info.IsDir() {
 			return diskFailure
 		}
-		return file.Sync()
+		return atomicfile.Sync(file)
 	}
 	if _, err := service.Export(t.Context(), movieID, target); !errors.Is(err, diskFailure) {
 		t.Fatalf("initial sync failure = %v", err)
@@ -206,7 +207,7 @@ func TestSubtitleRecoveryResyncsInstalledFileBeforeRemovingIntent(t *testing.T) 
 			if info.IsDir() == failDirectory {
 				return diskFailure
 			}
-			return file.Sync()
+			return atomicfile.Sync(file)
 		}
 		if err := restarted.Recover(t.Context()); !errors.Is(err, diskFailure) {
 			t.Fatalf("recovery sync failure = %v", err)
@@ -224,7 +225,7 @@ func TestSubtitleRecoveryResyncsInstalledFileBeforeRemovingIntent(t *testing.T) 
 		} else {
 			files++
 		}
-		return file.Sync()
+		return atomicfile.Sync(file)
 	}
 	if err := restarted.Recover(t.Context()); err != nil {
 		t.Fatal(err)

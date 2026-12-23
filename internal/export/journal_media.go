@@ -43,7 +43,7 @@ func publicationMedia(root, code string, subtitlePaths map[string]bool) (map[str
 		if err := checkRootPath(confined, relative, true); err != nil {
 			return err
 		}
-		entries, err := fs.ReadDir(confined.FS(), relative)
+		entries, err := fs.ReadDir(confined.FS(), filepath.ToSlash(relative))
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -68,6 +68,7 @@ func publicationMedia(root, code string, subtitlePaths map[string]bool) (map[str
 				}
 			}
 			_, video := VideoPart(stem, name)
+			video = video || (strings.EqualFold(filepath.Ext(name), ".strm") && GeneratedExportName(name, stem))
 			generated := video || mediaNFO(stem, name) || name == "poster.jpg" || name == "fanart.jpg"
 			if !generated {
 				continue
@@ -79,7 +80,10 @@ func publicationMedia(root, code string, subtitlePaths map[string]bool) (map[str
 			if err != nil {
 				return err
 			}
-			if video && ParseSTRMFileID(string(file.body)) != "" {
+			if video && ParseSTRMFileID(string(file.body)) == "" {
+				continue
+			}
+			if video {
 				owned = true
 				videos = append(videos, strings.TrimSuffix(name, ".strm"))
 			}

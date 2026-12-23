@@ -41,7 +41,7 @@ export const APP_NAV_ITEMS: readonly AppNavItem[] = [
   { label: '演员', icon: UsersIcon, to: '/actors' },
   { label: '关注', icon: BookmarkIcon, to: '/subscriptions' },
   { label: '探索', icon: CompassIcon, to: '/discover' },
-  { label: 'JavDB 搜索', icon: SearchIcon, to: '/search' },
+  { label: '搜索', icon: SearchIcon, to: '/search' },
   { label: '观看历史', icon: HistoryIcon, to: '/history' },
   { label: 'TOP 榜单', icon: TrophyIcon, to: '/top' },
   { label: '设置', icon: SettingsIcon, to: '/settings' }
@@ -53,26 +53,28 @@ export function AppNavigation() {
 
   return (
     <SidebarMenu className="gap-1">
-      {APP_NAV_ITEMS.filter(item => item.to !== '/top' || topConfig.data?.show_navigation).map(item => (
-        <SidebarMenuItem key={item.to}>
-          <SidebarMenuButton
-            render={
-              <Link
-                to={item.to}
-                activeOptions={{ exact: item.to === '/', includeSearch: false }}
-                // The router's active state drives both aria-current and the
-                // sidebar's data-active styling, so it is the single source of truth.
-                activeProps={{ 'data-active': '' }}
-                onClick={() => setOpenMobile(false)}
-              />
-            }
-            tooltip={item.label}
-          >
-            <item.icon aria-hidden="true" />
-            <span>{item.label}</span>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
-      ))}
+      {APP_NAV_ITEMS.filter(item => item.to !== '/top' || topConfig.data?.show_navigation).map(
+        item => (
+          <SidebarMenuItem key={item.to}>
+            <SidebarMenuButton
+              render={
+                <Link
+                  to={item.to}
+                  activeOptions={{ exact: item.to === '/', includeSearch: false }}
+                  // The router's active state drives both aria-current and the
+                  // sidebar's data-active styling, so it is the single source of truth.
+                  activeProps={{ 'data-active': '' }}
+                  onClick={() => setOpenMobile(false)}
+                />
+              }
+              tooltip={item.label}
+            >
+              <item.icon aria-hidden="true" />
+              <span>{item.label}</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        )
+      )}
     </SidebarMenu>
   )
 }

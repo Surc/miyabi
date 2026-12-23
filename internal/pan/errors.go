@@ -12,6 +12,8 @@ import (
 // RateLimitCooldown is the provider-wide cooldown after a risk-control or
 // rate-limit response. It is shared by all pan providers so their tasks handle
 // limits consistently.
+var ErrRateLimited = errors.New("115 access limit reached")
+
 const RateLimitCooldown = time.Hour
 
 func IsRateLimitMessage(message string) bool {
@@ -34,12 +36,11 @@ func NewRateLimitError(message string) error {
 }
 
 var (
-	ErrUnauthorized         = domain.E(domain.KindUnauthorized, "pan authorization required", nil)
-	ErrNotFound             = domain.E(domain.KindNotFound, "115 file not found", nil)
-	ErrOfflineExists        = domain.E(domain.KindConflict, "115 offline task already exists", nil)
-	ErrRateLimited          = errors.New("115 access limit reached")
-	ErrTranscodeUnavailable = errors.New("transcoded playback sources unavailable")
-	ErrDownloadUnavailable  = errors.New("direct download URL unavailable")
+	ErrUnauthorized         = domain.E(domain.KindUnauthorized, "网盘登录已失效，请前往设置重新登录", nil)
+	ErrNotFound             = domain.E(domain.KindNotFound, "网盘文件不存在", nil)
+	ErrOfflineExists        = domain.E(domain.KindConflict, "网盘离线任务已存在", nil)
+	ErrTranscodeUnavailable = errors.New("网盘暂不支持转码播放")
+	ErrDownloadUnavailable  = errors.New("网盘暂不支持直接下载")
 )
 
 type apiError struct {
@@ -60,19 +61,45 @@ func (err *apiError) Retryable() bool {
 }
 
 func (err *apiError) RetryWait() time.Duration {
-	if err.Retryable() {
+	return RateLimitWait(err.Message)
+}
+
+// RateLimitWait returns the cooldown for provider messages reporting a limit.
+func RateLimitWait(message string) time.Duration {
+	if IsRateLimitMessage(message) {
 		return RateLimitCooldown
 	}
 	return 0
 }
 
-func (err *apiError) DomainKind() domain.Kind {
+func (err *apiError) DomainKind() domain.Kind { return APIErrorKind(err) }
+
+// IsOfflineRejection applies only to AddOffline's response. A provider error
+// with no business code may be an incomplete response, not a rejection.
+func IsOfflineRejection(err error) bool {
+	if errors.Is(err, ErrOfflineExists) || errors.Is(err, ErrUnauthorized) {
+		return false
+	}
+	var api *apiError
+	if errors.As(err, &api) {
+		return api.Code != 0 && !api.Retryable()
+	}
+	var response *domain.Error
+	if errors.As(err, &response) {
+		return response.Kind == domain.KindInvalid || response.Kind == domain.KindConflict || response.Kind == domain.KindNotFound
+	}
+	var httpErr *domain.HTTPError
+	return errors.As(err, &httpErr) && (httpErr.StatusCode == 400 || httpErr.StatusCode == 404 || httpErr.StatusCode == 422)
+}
+
+// APIErrorKind lets each provider map its own codes via errors.Is.
+func APIErrorKind(err error) domain.Kind {
 	switch {
-	case err.Is(ErrUnauthorized):
+	case errors.Is(err, ErrUnauthorized):
 		return domain.KindUnauthorized
-	case err.Is(ErrNotFound):
+	case errors.Is(err, ErrNotFound):
 		return domain.KindNotFound
-	case err.Is(ErrOfflineExists):
+	case errors.Is(err, ErrOfflineExists):
 		return domain.KindConflict
 	default:
 		return domain.KindUpstream

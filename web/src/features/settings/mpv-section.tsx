@@ -1,4 +1,4 @@
-import { DownloadIcon, PlayIcon, Trash2Icon } from 'lucide-react'
+import { ArrowUpRightIcon, DownloadIcon, PlayIcon } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { SettingRow, SettingsSection } from './shared'
@@ -22,10 +22,18 @@ export function MpvSection() {
   return (
     <SettingsSection icon={<PlayIcon />} title="MPV 播放器">
       <SettingRow
-        title="使用 MPV 播放"
-        description="安装脚本后可直接唤起本机 MPV 播放。首次使用请下载安装脚本并执行。"
+        title="使用 MPV 播放（适用于 Windows）"
+        description="安装 MPV 后，下载并运行安装脚本，即可调用本机 MPV 播放影片"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="link"
+            nativeButton={false}
+            render={<a href="https://mpv.io/installation/" target="_blank" rel="noreferrer" />}
+          >
+            下载 MPV 播放器
+            <ArrowUpRightIcon data-icon="inline-end" />
+          </Button>
           <Button
             type="button"
             onClick={() => downloadScript('/api/mpv-bridge/install.ps1', 'install-mpv-bridge.ps1')}
@@ -40,7 +48,7 @@ export function MpvSection() {
               downloadScript('/api/mpv-bridge/uninstall.ps1', 'uninstall-mpv-bridge.ps1')
             }
           >
-            <Trash2Icon data-icon="inline-start" />
+            <DownloadIcon data-icon="inline-start" />
             下载卸载脚本
           </Button>
         </div>

@@ -43,7 +43,7 @@ func TestCatalogueSupplementKeepsLinksAndRatingWithoutReplacingMDCzFields(t *tes
 	if err != nil || result.Detail.ID != "catalogue-id" || result.Detail.Rating != 4.2 || result.Detail.RatingMax != 5 || result.Detail.Title != "Translated title" || result.Detail.Plot != "Introduction" || len(result.Detail.Sources) != 2 {
 		t.Fatalf("catalogue compatibility lost: %+v %v", result, err)
 	}
-	if _, err := s.Resolve(t.Context(), domain.MovieRef{Code: "TEST-001", JavDBID: "different"}); !domain.IsKind(err, domain.KindConflict) {
+	if _, err := s.Resolve(t.Context(), domain.MovieRef{Code: "TEST-001", JavdbID: "different"}); !domain.IsKind(err, domain.KindConflict) {
 		t.Fatalf("identity mismatch accepted: %v", err)
 	}
 	s.catalogue = func(context.Context, domain.MovieRef) (domain.MovieMetadata, error) {
@@ -95,7 +95,7 @@ func TestMetadataChecksProtocolIdentityAndPreservesKnownCatalogueID(t *testing.T
 			}
 			json.NewEncoder(w).Encode(map[string]any{"protocol": Protocol, "revision": scenario.revision, "configuration_id": "fixture-profile", "detail": map[string]string{"code": scenario.code, "title": "Fixture", "plot": "Saved synopsis"}, "images": []any{}})
 		})
-		value, err := s.Resolve(t.Context(), domain.MovieRef{Code: "TEST-001", JavDBID: "known"})
+		value, err := s.Resolve(t.Context(), domain.MovieRef{Code: "TEST-001", JavdbID: "known"})
 		if !scenario.valid {
 			if err == nil {
 				t.Fatal("accepted incompatible metadata")

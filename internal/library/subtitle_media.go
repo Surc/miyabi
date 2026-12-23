@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
 	"github.com/ppxb/miyabi/internal/ent"
+	entfile "github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/subtitle"
 	"github.com/ppxb/miyabi/internal/export"
@@ -41,22 +43,22 @@ type SubtitleVideo struct {
 }
 
 func (s *Service) MovieSubtitles(ctx context.Context, id int) ([]SubtitleVideo, error) {
-	var videos []SubtitleVideo
-	err := s.withSubtitleMedia(ctx, id, func(_ *os.Root, _ string, media []SubtitleVideo) error {
-		videos = media
+	videos := []SubtitleVideo{}
+	err := s.withSubtitleMedia(ctx, id, 0, func(_ *os.Root, _ string, media []SubtitleVideo) error {
+		videos = append(videos, media...)
 		return nil
 	})
 	return videos, err
 }
 
-func (s *Service) withSubtitleMedia(ctx context.Context, id int, run func(*os.Root, string, []SubtitleVideo) error) error {
+func (s *Service) withSubtitleMedia(ctx context.Context, id, videoID int, run func(*os.Root, string, []SubtitleVideo) error) error {
 	return s.exportMgr.WithConfig(func(cfg export.Config) error {
 		load := func(mounts []domain.LibrarySource) error {
-			sources, err := s.mergeSources(ctx, mounts)
+			sources, err := s.enabledSources(ctx)
 			if err != nil {
 				return err
 			}
-			scope := fileScope(sources)
+			scope := sources.fileScope("")
 			record, err := s.database.Movie.Query().Where(movie.IDEQ(id), movie.HasFilesWith(scope)).
 				WithFiles(func(query *ent.FileQuery) { query.Where(scope) }).Only(ctx)
 			if ent.IsNotFound(err) {
@@ -65,26 +67,55 @@ func (s *Service) withSubtitleMedia(ctx context.Context, id int, run func(*os.Ro
 			if err != nil {
 				return err
 			}
-			if cfg.EmbyDir == "" {
-				return run(nil, "", []SubtitleVideo{})
+			// Keep each local source under its own filesystem root. Cloud tracks
+			// are attached to the account-qualified STRMs in the export root.
+			groups := make(map[string][]*ent.File)
+			selectedRoot := ""
+			for _, file := range record.Edges.Files {
+				dir := cfg.EmbyDir
+				if file.AccountID == domain.LocalAccountID {
+					dir = file.RootID
+				}
+				if dir == "" {
+					continue
+				}
+				groups[dir] = append(groups[dir], file)
+				if file.ID == videoID {
+					selectedRoot = dir
+				}
 			}
-			dir, err := canonicalDirectory(cfg.EmbyDir)
-			if os.IsNotExist(err) {
-				return run(nil, "", []SubtitleVideo{})
+			if videoID != 0 && selectedRoot == "" {
+				return run(nil, "", nil)
 			}
-			if err != nil {
-				return err
+			for _, configured := range slices.Sorted(maps.Keys(groups)) {
+				if videoID != 0 && configured != selectedRoot {
+					continue
+				}
+				dir, err := canonicalDirectory(configured)
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				root, err := os.OpenRoot(dir)
+				if err != nil {
+					return err
+				}
+				record.Edges.Files = groups[configured]
+				videos, err := s.subtitleVideos(ctx, root, configured, record)
+				if err == nil {
+					err = run(root, dir, videos)
+				}
+				root.Close()
+				if err != nil || videoID != 0 {
+					return err
+				}
 			}
-			root, err := os.OpenRoot(dir)
-			if err != nil {
-				return err
+			if videoID != 0 {
+				return run(nil, "", nil)
 			}
-			defer root.Close()
-			videos, err := s.subtitleVideos(ctx, root, cfg.EmbyDir, record)
-			if err != nil {
-				return err
-			}
-			return run(root, dir, videos)
+			return nil
 		}
 		if s.drive != nil {
 			return s.drive.WithMounts(ctx, load)
@@ -143,11 +174,24 @@ func (s *Service) subtitleVideos(ctx context.Context, root *os.Root, configuredD
 			part, _ = export.VideoPart(filepath.Base(directory), file.Name)
 		}
 		if file.AccountID != domain.LocalAccountID {
-			matches := byID[file.FileID]
+			matches := byID[domain.FileReference(file.AccountID, file.FileID)]
+			if len(matches) == 0 && len(byID[file.FileID]) != 0 {
+				// Unqualified pre-upgrade links must identify a single file.
+				count, err := s.database.File.Query().Where(entfile.FileIDEQ(file.FileID)).Count(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if count == 1 {
+					matches = byID[file.FileID]
+				}
+			}
 			if len(matches) != 1 {
 				continue
 			}
 			path, part = matches[0].path, matches[0].part
+		}
+		if filepath.IsAbs(path) {
+			path = subtitleRelativePath(root.Name(), configuredDir, path)
 		}
 		if !filepath.IsLocal(path) || !domain.IsMedia(filepath.Base(path)) {
 			continue

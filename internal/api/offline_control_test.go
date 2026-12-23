@@ -21,12 +21,12 @@ type controlledOffline struct {
 	ed2kPage  int
 }
 
-func (m *controlledOffline) Add(_ context.Context, _, hash string) (domain.OfflineSubmission, error) {
+func (m *controlledOffline) AcceptForAccount(_ context.Context, _, _, _, hash string) (domain.OfflineSubmission, error) {
 	m.addedHash = hash
 	return domain.OfflineSubmission{}, nil
 }
 
-func (m *controlledOffline) AddED2K(_ context.Context, _, id string, page int) (domain.OfflineSubmission, error) {
+func (m *controlledOffline) AcceptED2K(_ context.Context, _, _, _, id string, page int) (domain.OfflineSubmission, error) {
 	m.ed2kID, m.ed2kPage = id, page
 	return domain.OfflineSubmission{}, nil
 }
@@ -49,13 +49,13 @@ func TestOfflineAddValidatesMagnetAndED2KSelectors(t *testing.T) {
 		id   string
 		page int
 	}{
-		{body: `{"hash":"` + hash + `"}`, hash: hash},
-		{body: `{"ed2k":"` + id + `","page":2}`, id: id, page: 2},
-		{body: `{"ed2k":"` + id + `"}`, id: id, page: 1},
-		{body: `{"hash":"` + hash[:32] + `"}`},
-		{body: `{"hash":"` + hash + `","ed2k":"` + id + `"}`},
-		{body: `{"ed2k":"ed2k://|file|different|1234|abcdef|/"}`},
-		{body: `{"ed2k":"` + id + `","page":1001}`},
+		{body: `{"account_id":"a","directory_id":"d","hash":"` + hash + `"}`, hash: hash},
+		{body: `{"account_id":"a","directory_id":"d","ed2k":"` + id + `","page":2}`, id: id, page: 2},
+		{body: `{"account_id":"a","directory_id":"d","ed2k":"` + id + `"}`, id: id, page: 1},
+		{body: `{"account_id":"a","directory_id":"d","hash":"` + hash[:32] + `"}`},
+		{body: `{"account_id":"a","directory_id":"d","hash":"` + hash + `","ed2k":"` + id + `"}`},
+		{body: `{"account_id":"a","directory_id":"d","ed2k":"ed2k://|file|different|1234|abcdef|/"}`},
+		{body: `{"account_id":"a","directory_id":"d","ed2k":"` + id + `","page":1001}`},
 		{body: `{}`},
 	} {
 		*manager = controlledOffline{}

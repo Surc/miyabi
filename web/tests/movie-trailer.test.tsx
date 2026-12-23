@@ -16,7 +16,7 @@ test('trailer tile precedes the original images and does not preload a video', (
   const html = renderToStaticMarkup(
     <MovieMediaPreviews images={images} video="https://example.com/preview.mp4" cover="" />
   )
-  expect(html.indexOf('播放预告')).toBeLessThan(html.indexOf('original.jpg'))
+  expect(html.indexOf('播放预告')).toBeLessThan(html.indexOf('thumb.jpg'))
   expect(html).toContain('预告与预览图')
   expect(html).not.toContain('<video')
   expect(html).not.toContain('src="https://example.com/preview.mp4"')

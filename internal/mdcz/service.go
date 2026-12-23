@@ -226,7 +226,7 @@ func (s *Service) Resolve(ctx context.Context, ref domain.MovieRef) (domain.Movi
 		return result.MovieMetadata, nil
 	}
 	detail := catalogue.Detail
-	if !codeid.IsFormatEquivalent(ref.Code, detail.Code) || (ref.JavDBID != "" && ref.JavDBID != detail.ID) {
+	if !codeid.IsFormatEquivalent(ref.Code, detail.Code) || (ref.JavdbID != "" && ref.JavdbID != detail.ID) {
 		return domain.MovieMetadata{}, domain.E(domain.KindConflict, "JavDB 身份与 MDCz 资料不一致", nil)
 	}
 	result.Detail.ID = detail.ID
@@ -263,10 +263,10 @@ func (s *Service) resolve(ctx context.Context, cfg Settings, ref domain.MovieRef
 		}
 	}
 	result.Detail.Code = codeid.Normalize(ref.Code)
-	result.Detail.ID = ref.JavDBID
+	result.Detail.ID = ref.JavdbID
 	result.Detail.Sources = []domain.SourceID{{Provider: "mdcz", ID: result.Detail.Code}}
-	if ref.JavDBID != "" {
-		result.Detail.Sources = append(result.Detail.Sources, domain.SourceID{Provider: "javdb", ID: ref.JavDBID})
+	if ref.JavdbID != "" {
+		result.Detail.Sources = append(result.Detail.Sources, domain.SourceID{Provider: "javdb", ID: ref.JavdbID})
 	}
 	if result.Detail.Plot != "" {
 		body, err := json.Marshal(Synopsis{Enabled: true, Plot: result.Detail.Plot, ConfigurationID: result.ConfigurationID})

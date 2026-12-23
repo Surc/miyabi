@@ -223,7 +223,7 @@ func (s *BrowseExtension) ImportCache(ctx context.Context, src io.ReaderAt, size
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	s.store.generation++
-	s.loads.reset()
+	s.loads.detach()
 	for _, file := range archive.File {
 		if file.Name == "manifest.json" {
 			continue

@@ -2,6 +2,7 @@ package library
 
 import (
 	"fmt"
+	"github.com/ppxb/miyabi/internal/export"
 	"reflect"
 	"testing"
 
@@ -38,11 +39,15 @@ func TestResourceVersionsUseCurrentFilesWithoutCombiningDifferentCopies(t *testi
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	client := store.Client
+	root, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	film := client.Movie.Create().SetCode("TEST-001").SaveX(ctx)
 	orphan := client.Movie.Create().SetCode("TEST-002").SaveX(ctx)
 	for i, entry := range []struct{ account, root, name string }{
-		{domain.LocalAccountID, "local", "TEST-001-C.mp4"},
-		{domain.LocalAccountID, "local", "TEST-001-C-part2.mp4"},
+		{domain.LocalAccountID, root, "TEST-001-C.mp4"},
+		{domain.LocalAccountID, root, "TEST-001-C-part2.mp4"},
 		{"account", "root", "TEST-001-破解.mp4"},
 		{"account", "root", "TEST-001.mp4"},
 		{"account", "other-root", "TEST-001-C-破解.mp4"},
@@ -51,7 +56,7 @@ func TestResourceVersionsUseCurrentFilesWithoutCombiningDifferentCopies(t *testi
 		client.File.Create().SetFileID(fmt.Sprint(i)).SetName(entry.name).SetSize(1).
 			SetAccountID(entry.account).SetRootID(entry.root).SetMovieID(film.ID).ExecX(ctx)
 	}
-	service := &Service{database: client}
+	service := &Service{database: client, exportMgr: export.NewManager(export.Config{EmbyDir: root})}
 	for _, mounted := range []bool{false, true} {
 		labels := []string{"中文"}
 		if mounted {

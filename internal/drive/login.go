@@ -13,111 +13,172 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const (
-	loginLifetime                         = 10 * time.Minute
-	loginVerificationDelay                = time.Minute
-	loginRateLimited       pan.LoginState = "rate_limited"
-)
+const loginVerificationDelay = time.Minute
+const loginRateLimited pan.LoginState = "rate_limited"
+const loginLifetime = 10 * time.Minute
 
 var loginPollWindow = 30 * time.Second
 
-// qrLogin owns the QR login state machine. Its session is guarded by drive.mu;
-// replacing or accepting a session also holds drive.commit so disconnects and
-// credential writes cannot race with a new login.
-type qrLogin struct {
-	drive   *Drive
-	session *loginSession
+type qrLoginClient interface {
+	BeginLogin(context.Context) (*pan.Login, error)
+	LoginStatus(context.Context, *pan.Login) (pan.LoginState, error)
+	ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error)
 }
 
-// LoginSession represents an active QR code login attempt.
+type loginPoll func(context.Context, func() bool) (pan.Tokens, pan.LoginState, error)
+
+type loginStart struct {
+	qrCode   string
+	lifetime time.Duration
+	poll     loginPoll
+}
+
+// LoginSession represents an active QR code login attempt. QRCodeURL holds
+// either a QR image data URL or the authorization URL the client encodes.
 type LoginSession struct {
-	ID     string `json:"id"`
-	QRCode string `json:"qr_code,omitempty"`
+	ID        string `json:"id"`
+	QRCodeURL string `json:"qr_code_url"`
 }
 
 // LoginStatus represents the current state of a QR login session.
 type LoginStatus struct {
+	RetryAfterSeconds int64          `json:"retry_after_seconds,omitempty"`
 	State             pan.LoginState `json:"state"`
 	AccountID         string         `json:"account_id,omitempty"`
-	RetryAfterSeconds int64          `json:"retry_after_seconds,omitempty"`
 }
 
 type loginSession struct {
-	id        string
-	accountID string
-	login     *pan.Login
-	tokens    pan.Tokens
-	state     pan.LoginState
-	err       error
-	startedAt time.Time
 	retryAt   time.Time
+	id        string
+	expiresAt time.Time
+	status    LoginStatus
+	poll      loginPoll
+	tokens    *pan.Tokens
 	work      singleflight.Group
 }
 
-func (d *Drive) BeginLogin(ctx context.Context) (LoginSession, error) {
-	return d.login.begin(ctx)
+func newQRProvider(client Client) *storageProvider {
+	provider := &storageProvider{client: client, name: "115"}
+	qr, ok := client.(qrLoginClient)
+	if !ok {
+		return provider
+	}
+	provider.begin = func(ctx context.Context) (loginStart, error) {
+		login, err := qr.BeginLogin(ctx)
+		if err != nil {
+			return loginStart{}, fmt.Errorf("start 115 login: %w", err)
+		}
+		return loginStart{
+			qrCode:   "data:image/png;base64," + base64.StdEncoding.EncodeToString(login.QRCode),
+			lifetime: loginLifetime,
+			poll: func(ctx context.Context, current func() bool) (pan.Tokens, pan.LoginState, error) {
+				return pollQRLogin(ctx, qr, login, current)
+			},
+		}, nil
+	}
+	return provider
 }
 
-func (d *Drive) LoginStatus(ctx context.Context, id string) (LoginStatus, error) {
-	return d.login.status(ctx, id)
+func pollQRLogin(ctx context.Context, client qrLoginClient, login *pan.Login, current func() bool) (pan.Tokens, pan.LoginState, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, loginPollWindow)
+	state, err := client.LoginStatus(pollCtx, login)
+	elapsed := errors.Is(pollCtx.Err(), context.DeadlineExceeded)
+	cancel()
+	if err != nil {
+		if elapsed {
+			return pan.Tokens{}, pan.LoginWaiting, nil
+		}
+		return pan.Tokens{}, "", fmt.Errorf("poll 115 login: %w", err)
+	}
+	if state != pan.LoginAuthorized {
+		return pan.Tokens{}, state, nil
+	}
+	if !current() {
+		return pan.Tokens{}, pan.LoginCanceled, nil
+	}
+	exchangeCtx, stop := context.WithTimeout(ctx, upstreamTimeout)
+	defer stop()
+	tokens, err := client.ExchangeToken(exchangeCtx, login)
+	return tokens, state, err
 }
 
-func (l *qrLogin) begin(ctx context.Context) (LoginSession, error) {
-	d := l.drive
-	if err := d.commit.Lock(ctx); err != nil {
+func (d *Drive) BeginLogin(ctx context.Context, providerID string) (LoginSession, error) {
+	if err := ctx.Err(); err != nil {
 		return LoginSession{}, err
 	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		d.commit.Unlock()
+	provider := d.providers[providerID]
+	if provider == nil || provider.begin == nil {
+		return LoginSession{}, domain.E(domain.KindInvalid, "登录未配置", nil)
+	}
+	done, ok := d.StartWork()
+	if !ok {
 		return LoginSession{}, context.Canceled
 	}
-	if session := l.session; session != nil && session.state == loginRateLimited && session.err == nil {
+	defer done()
+	d.mu.Lock()
+	if pending := provider.session; pending != nil && !pending.retryAt.IsZero() {
 		d.mu.Unlock()
-		d.commit.Unlock()
-		return LoginSession{ID: session.id}, nil
+		return LoginSession{ID: pending.id}, nil
 	}
-	session := &loginSession{id: uuid.NewString(), state: pan.LoginWaiting, startedAt: d.now()}
-	l.session = session
+	provider.generation++
+	generation := provider.generation
 	d.mu.Unlock()
-	d.commit.Unlock()
 
-	login, err := d.client.BeginLogin(ctx)
+	requestCtx, cancel := context.WithTimeout(ctx, upstreamTimeout)
+	start, err := provider.begin(requestCtx)
+	cancel()
+	if err != nil {
+		return LoginSession{}, err
+	}
+	session := &loginSession{
+		id:        uuid.NewString(),
+		expiresAt: time.Now().Add(start.lifetime),
+		status:    LoginStatus{State: pan.LoginWaiting},
+		poll:      start.poll,
+	}
+	if err := provider.sessionLock.Lock(ctx); err != nil {
+		return LoginSession{}, err
+	}
+	defer provider.sessionLock.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if l.session != session || d.closed {
-		return LoginSession{}, domain.E(domain.KindConflict, "115 登录会话已变更，请重新扫码", nil)
+	if err := ctx.Err(); err != nil {
+		return LoginSession{}, err
 	}
-	if err != nil {
-		l.session = nil
-		return LoginSession{}, fmt.Errorf("start 115 login: %w", err)
+	if d.closed {
+		return LoginSession{}, context.Canceled
 	}
-	session.login = login
-	return LoginSession{
-		ID: session.id, QRCode: "data:image/png;base64," + base64.StdEncoding.EncodeToString(login.QRCode),
-	}, nil
+	if provider.generation != generation {
+		return LoginSession{}, domain.E(domain.KindConflict, provider.name+" 登录会话已变更，请重新扫码", nil)
+	}
+	provider.session = session
+	return LoginSession{ID: session.id, QRCodeURL: start.qrCode}, nil
 }
 
-func (l *qrLogin) status(ctx context.Context, id string) (LoginStatus, error) {
-	d := l.drive
+func (d *Drive) LoginStatus(ctx context.Context, providerID, id string) (LoginStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return LoginStatus{}, err
 	}
+	provider := d.providers[providerID]
+	if provider == nil || provider.begin == nil {
+		return LoginStatus{}, domain.E(domain.KindInvalid, "登录未配置", nil)
+	}
 	d.mu.Lock()
-	session := l.session
-	if session == nil || session.id != id || session.login == nil && session.err == nil && session.state == pan.LoginWaiting {
-		d.mu.Unlock()
+	session := provider.session
+	d.mu.Unlock()
+	if session == nil {
 		return LoginStatus{State: pan.LoginExpired}, nil
 	}
-	d.mu.Unlock()
+	if session.id != id {
+		return LoginStatus{State: pan.LoginCanceled}, nil
+	}
 	result := session.work.DoChan("status", func() (any, error) {
 		done, ok := d.StartWork()
 		if !ok {
 			return LoginStatus{}, context.Canceled
 		}
 		defer done()
-		return l.poll(ctx, session)
+		return d.pollLogin(context.WithoutCancel(ctx), providerID, session)
 	})
 	select {
 	case <-ctx.Done():
@@ -130,125 +191,86 @@ func (l *qrLogin) status(ctx context.Context, id string) (LoginStatus, error) {
 	}
 }
 
-func (l *qrLogin) poll(ctx context.Context, session *loginSession) (LoginStatus, error) {
-	d := l.drive
-	d.mu.Lock()
-	if l.session != session {
-		d.mu.Unlock()
-		return LoginStatus{State: pan.LoginExpired}, nil
+func (d *Drive) pollLogin(ctx context.Context, providerID string, session *loginSession) (LoginStatus, error) {
+	provider := d.providers[providerID]
+	current := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return !d.closed && provider.session == session
 	}
-	if session.err != nil || session.state != pan.LoginWaiting && session.state != pan.LoginScanned && session.state != loginRateLimited {
-		status, err := LoginStatus{State: session.state, AccountID: session.accountID}, session.err
-		d.mu.Unlock()
-		return status, err
+	if !current() {
+		return LoginStatus{State: pan.LoginCanceled}, nil
 	}
-	now := d.now()
-	if session.login != nil && now.Sub(session.startedAt) > loginLifetime {
-		session.state = pan.LoginExpired
-		session.login = nil
-		d.mu.Unlock()
-		return LoginStatus{State: pan.LoginExpired}, nil
+	if session.poll == nil && session.tokens == nil {
+		return session.status, nil
 	}
-	if session.state == loginRateLimited {
-		delay := session.retryAt.Sub(now)
-		d.mu.Unlock()
-		if delay > 0 {
-			return rateLimitedLoginStatus(delay), nil
+	if delay := session.retryAt.Sub(d.now()); delay > 0 {
+		return LoginStatus{State: loginRateLimited, RetryAfterSeconds: int64((delay-1)/time.Second) + 1}, nil
+	}
+	if session.tokens == nil && !time.Now().Before(session.expiresAt) {
+		return session.finish(pan.LoginExpired, ""), nil
+	}
+	if session.tokens == nil {
+		tokens, state, err := session.poll(ctx, current)
+		if !current() {
+			return LoginStatus{State: pan.LoginCanceled}, nil
 		}
-		return l.complete(ctx, session)
-	}
-	login := session.login
-	d.mu.Unlock()
-
-	pollContext, stopPoll := context.WithTimeout(context.WithoutCancel(ctx), loginPollWindow)
-	state, err := d.client.LoginStatus(pollContext, login)
-	elapsed := errors.Is(pollContext.Err(), context.DeadlineExceeded)
-	stopPoll()
-	if err != nil {
-		if !elapsed {
-			return LoginStatus{}, fmt.Errorf("poll 115 login: %w", err)
+		if err != nil {
+			return LoginStatus{}, err
 		}
-		state, err = pan.LoginWaiting, nil
+		switch state {
+		case pan.LoginWaiting:
+			return session.status, nil
+		case pan.LoginScanned:
+			session.status.State = state
+			return session.status, nil
+		case pan.LoginAuthorized:
+			session.tokens = &tokens
+			session.poll = nil
+		default:
+			return session.finish(state, ""), nil
+		}
 	}
-	if state == pan.LoginAuthorized {
-		return l.complete(ctx, session)
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if l.session != session {
-		return LoginStatus{State: pan.LoginExpired}, nil
-	}
-	if state == pan.LoginWaiting && session.state == pan.LoginScanned {
-		state = pan.LoginScanned
-	}
-	session.state = state
-	if state != pan.LoginWaiting && state != pan.LoginScanned {
-		session.login = nil
-	}
-	return LoginStatus{State: state}, nil
-}
-
-func rateLimitedLoginStatus(delay time.Duration) LoginStatus {
-	return LoginStatus{State: loginRateLimited, RetryAfterSeconds: int64((delay-1)/time.Second) + 1}
-}
-
-func (l *qrLogin) complete(ctx context.Context, session *loginSession) (LoginStatus, error) {
-	d := l.drive
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamTimeout)
+	accountCtx, cancel := context.WithTimeout(ctx, upstreamTimeout)
 	defer cancel()
-	if err := d.commit.Lock(ctx); err != nil {
-		return LoginStatus{}, err
-	}
-	defer d.commit.Unlock()
-	d.mu.Lock()
-	if l.session != session {
-		d.mu.Unlock()
-		return LoginStatus{State: pan.LoginExpired}, nil
-	}
-	login, tokens := session.login, session.tokens
-	d.mu.Unlock()
-
+	var account pan.Account
 	var err error
-	if login != nil {
-		tokens, err = d.client.ExchangeToken(ctx, login)
-		if err != nil {
-			err = fmt.Errorf("complete 115 login: %w", err)
-		} else {
-			login = nil
-		}
-	} else if !tokens.ExpiresAt.IsZero() && !d.now().Before(tokens.ExpiresAt) {
-		var refreshed pan.Tokens
-		refreshed, err = d.client.RefreshToken(ctx, tokens.RefreshToken)
-		if err != nil {
-			err = fmt.Errorf("refresh 115 login credentials: %w", err)
-		} else {
-			tokens = refreshed
+	if !session.tokens.ExpiresAt.IsZero() && !d.now().Before(session.tokens.ExpiresAt) {
+		var next pan.Tokens
+		next, err = provider.client.RefreshToken(accountCtx, session.tokens.RefreshToken)
+		if err == nil {
+			session.tokens = &next
 		}
 	}
-
-	var accountID string
 	if err == nil {
-		accountID, err = d.acceptLogin(ctx, tokens)
+		account, err = provider.client.Account(accountCtx, session.tokens.AccessToken)
+	}
+	if providerID == Provider115 && (errors.Is(err, pan.ErrRateLimited) || domain.IsKind(err, domain.KindRateLimited)) {
+		delay := loginVerificationDelay
+		var retry interface{ RetryWait() time.Duration }
+		if errors.As(err, &retry) {
+			delay = max(delay, retry.RetryWait())
+		}
+		d.mu.Lock()
+		session.retryAt = d.now().Add(delay)
+		d.mu.Unlock()
+		return LoginStatus{State: loginRateLimited, RetryAfterSeconds: int64((delay-1)/time.Second) + 1}, nil
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	retryAfter, retryable := domain.RetryDelay(err)
-	if errors.Is(err, pan.ErrRateLimited) || session.state == loginRateLimited && retryable {
-		delay := max(loginVerificationDelay, retryAfter)
-		session.state = loginRateLimited
-		session.login, session.tokens = login, tokens
-		session.retryAt = d.now().Add(delay)
-		return rateLimitedLoginStatus(delay), nil
-	}
-	session.login, session.tokens = nil, pan.Tokens{}
+	session.retryAt = time.Time{}
+	d.mu.Unlock()
 	if err != nil {
-		if session.state == loginRateLimited && errors.Is(err, pan.ErrUnauthorized) {
-			session.state = pan.LoginExpired
-			return LoginStatus{State: pan.LoginExpired}, nil
+		if errors.Is(err, pan.ErrUnauthorized) {
+			return LoginStatus{}, domain.E(domain.KindUpstream, provider.name+"账号信息读取失败，请重新扫码", nil)
 		}
-		session.err = err
 		return LoginStatus{}, err
 	}
-	session.state, session.accountID = pan.LoginAuthorized, accountID
-	return LoginStatus{State: session.state, AccountID: accountID}, nil
+	return d.acceptLogin(accountCtx, providerID, session, account.ID)
+}
+
+func (session *loginSession) finish(state pan.LoginState, accountID string) LoginStatus {
+	session.status = LoginStatus{State: state, AccountID: accountID}
+	session.poll = nil
+	session.tokens = nil
+	return session.status
 }

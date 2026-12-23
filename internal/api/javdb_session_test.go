@@ -37,7 +37,7 @@ func (s *javdbSessionStub) SearchWithJavDBSession(_ context.Context, query strin
 	return []catalogue.Movie{}, nil
 }
 
-func (s *javdbSessionStub) LoginJavDB(context.Context, string, string) error {
+func (s *javdbSessionStub) LoginJavDBSession(context.Context, string, string) error {
 	if s.loginErr != nil {
 		return s.loginErr
 	}

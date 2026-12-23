@@ -1,37 +1,39 @@
-'use client'
-
-import '../styles/base.css'
-import '../styles/audio/theme.css'
-import '../styles/video/captions.css'
-import '../styles/video/theme.css'
 import { ErrorDialog as ErrorDialogPrimitive } from '@videojs/react'
 import { usePlayer } from '@videojs/react/video'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
 import { describeApiError } from '@/api/client'
-import { fetchMpvLink } from '@/api/play'
 import { Button } from '@/components/videojs/ui/button'
+import {
+  externalPlayerName,
+  externalPlayerPlayLabel,
+  isIOSDevice,
+  resolveExternalPlayerURL
+} from '@/lib/external-player'
 import { cn } from '@/lib/resolve-class-name'
 
 const primaryButtonClass =
-  'h-media-control w-full flex-1 bg-media-primary! px-4 py-2 font-medium text-media-primary-foreground!'
+  'h-media-control w-full min-w-0 flex-1 bg-media-primary! px-4 py-2 font-medium whitespace-nowrap text-media-primary-foreground!'
 
-export function ErrorDialog({ movieId }: { movieId?: number }) {
+export function ErrorDialog({ movieId, movieName }: { movieId?: number; movieName?: string }) {
   const error = usePlayer(state => state.error)
+  const dismissError = usePlayer(state => state.dismissError)
   const [launching, setLaunching] = useState(false)
   // Decode (3) and unsupported-source/format (4) errors are exactly the cases
-  // where the local MPV player is the useful fallback.
+  // where the external player is the useful fallback.
   const undecodable = error != null && (error.code === 3 || error.code === 4)
+  const ios = isIOSDevice()
+  const showExternalPlayer = undecodable && movieId !== undefined && !ios
 
-  async function playWithMpv() {
+  async function playWithExternalPlayer() {
     if (launching || movieId === undefined) return
     setLaunching(true)
     try {
-      const { url } = await fetchMpvLink(movieId)
+      const { url } = await resolveExternalPlayerURL(movieId, movieName)
       window.location.href = url
     } catch (err) {
-      toast.error('无法唤起 MPV', { description: describeApiError(err) })
+      toast.error(`无法唤起 ${externalPlayerName()}`, { description: describeApiError(err) })
     } finally {
       setLaunching(false)
     }
@@ -40,6 +42,10 @@ export function ErrorDialog({ movieId }: { movieId?: number }) {
   return (
     <ErrorDialogPrimitive.Root>
       <ErrorDialogPrimitive.Backdrop
+        onClick={event => {
+          event.stopPropagation()
+          dismissError?.()
+        }}
         className={cn(
           'absolute inset-0 z-40 rounded-[inherit] bg-media-backdrop/20 opacity-100 backdrop-filter-media-dialog',
           'transition-opacity delay-media-dialog duration-media-dialog ease-out not-data-open:hidden',
@@ -64,21 +70,26 @@ export function ErrorDialog({ movieId }: { movieId?: number }) {
             {undecodable ? '在线播放器解码失败' : null}
           </ErrorDialogPrimitive.Title>
           <ErrorDialogPrimitive.Description className={'m-0 wrap-anywhere opacity-70'}>
-            {undecodable ? '当前视频的编码浏览器无法解码，请使用本地 MPV 播放器观看。' : null}
+            {undecodable
+              ? ios
+                ? `当前视频的编码浏览器无法解码，请点击页面中的「${externalPlayerPlayLabel()}」按钮观看。`
+                : '当前视频的编码浏览器无法解码，请使用本地 MPV 播放器观看。'
+              : null}
           </ErrorDialogPrimitive.Description>
         </div>
         <div className={'flex shrink-0 gap-2'}>
-          {undecodable && movieId !== undefined ? (
+          {showExternalPlayer ? (
             <Button
               type="button"
               disabled={launching}
-              onClick={() => void playWithMpv()}
+              onClick={() => void playWithExternalPlayer()}
               className={primaryButtonClass}
             >
-              {launching ? '正在唤起…' : '使用 MPV 播放'}
+              {launching ? '正在唤起…' : externalPlayerPlayLabel()}
             </Button>
-          ) : null}
-          <ErrorDialogPrimitive.Close render={<Button />} className={primaryButtonClass} />
+          ) : (
+            <ErrorDialogPrimitive.Close render={<Button />} className={primaryButtonClass} />
+          )}
         </div>
       </ErrorDialogPrimitive.Popup>
     </ErrorDialogPrimitive.Root>

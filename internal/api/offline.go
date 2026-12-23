@@ -10,10 +10,8 @@ import (
 )
 
 type OfflineManager interface {
-	Add(context.Context, string, string) (domain.OfflineSubmission, error)
-	AddED2K(context.Context, string, string, int) (domain.OfflineSubmission, error)
-	AddED2KForAccount(context.Context, string, string, string, int) (domain.OfflineSubmission, error)
-	AddForAccount(context.Context, string, string, string) (domain.OfflineSubmission, error)
+	AcceptForAccount(context.Context, string, string, string, string) (domain.OfflineSubmission, error)
+	AcceptED2K(context.Context, string, string, string, string, int) (domain.OfflineSubmission, error)
 	ActivityForAccount(context.Context, string) (offline.Activity, error)
 	ActivityForCode(context.Context, string) (offline.Activity, error)
 	Cancel(context.Context, int) (domain.OfflineSubmission, error)
@@ -60,10 +58,11 @@ func offlineActivityHandler(manager OfflineManager) gin.HandlerFunc {
 }
 
 type offlineInput struct {
-	Hash      string `json:"hash" binding:"omitempty,len=40,hexadecimal"`
-	ED2K      string `json:"ed2k" binding:"max=57"`
-	Page      int    `json:"page" binding:"omitempty,min=1,max=1000"`
-	AccountID string `json:"account_id"`
+	Hash        string `json:"hash" binding:"omitempty,len=40,hexadecimal"`
+	ED2K        string `json:"ed2k" binding:"max=57"`
+	Page        int    `json:"page" binding:"omitempty,min=1,max=1000"`
+	AccountID   string `json:"account_id" binding:"required"`
+	DirectoryID string `json:"directory_id"`
 }
 
 var ed2kResourceID = regexp.MustCompile(`^ed2k:[a-f0-9]{32}:[1-9][0-9]{0,18}$`)
@@ -88,21 +87,11 @@ func offlineAddHandler(offline OfflineManager) gin.HandlerFunc {
 				return
 			}
 			page := max(input.Page, 1)
-			if input.AccountID == "" {
-				submission, err := offline.AddED2K(c.Request.Context(), uri.ID, input.ED2K, page)
-				accepted(c, submission, err)
-				return
-			}
-			submission, err := offline.AddED2KForAccount(c.Request.Context(), input.AccountID, uri.ID, input.ED2K, page)
+			submission, err := offline.AcceptED2K(c.Request.Context(), input.AccountID, input.DirectoryID, uri.ID, input.ED2K, page)
 			accepted(c, submission, err)
 			return
 		}
-		if input.AccountID != "" {
-			submission, err := offline.AddForAccount(c.Request.Context(), input.AccountID, uri.ID, input.Hash)
-			accepted(c, submission, err)
-			return
-		}
-		submission, err := offline.Add(c.Request.Context(), uri.ID, input.Hash)
+		submission, err := offline.AcceptForAccount(c.Request.Context(), input.AccountID, input.DirectoryID, uri.ID, input.Hash)
 		accepted(c, submission, err)
 	}
 }

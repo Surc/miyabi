@@ -115,7 +115,7 @@ func (s *BrowseExtension) ClearCache(scope string) (BrowseCacheStats, error) {
 		return BrowseCacheStats{}, domain.E(domain.KindInvalid, "不支持的缓存清理范围", nil)
 	}
 	stats, err := s.store.clear(scope)
-	s.loads.reset()
+	s.loads.detach()
 	return stats, err
 }
 

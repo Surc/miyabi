@@ -39,7 +39,7 @@ func readMediaFiles(root fs.FS, directory, stem string) ([]string, error) {
 				continue
 			}
 			_, video := VideoPart(stem, name)
-			if video || mediaNFO(stem, name) || name == "poster.jpg" || name == "fanart.jpg" {
+			if video || (strings.EqualFold(filepath.Ext(name), ".strm") && GeneratedExportName(name, stem)) || mediaNFO(stem, name) || name == "poster.jpg" || name == "fanart.jpg" {
 				files = append(files, filepath.Join(dir, name))
 			}
 		}

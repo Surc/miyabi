@@ -27,7 +27,7 @@ func isFakeIP(ip net.IP) bool {
 }
 
 func lookupSafeIPs(ctx context.Context, hostname string) ([]net.IP, error) {
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", hostname)
+	ips, err := lookupIP(ctx, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("resolve hostname %s: %w", hostname, err)
 	}

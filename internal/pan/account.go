@@ -8,22 +8,48 @@ import (
 )
 
 type Account struct {
-	ID     string
-	Name   string
-	Avatar string
-	Level  string
-	Space  AccountSpace
+	ID     string       `json:"id"`
+	Name   string       `json:"name"`
+	Avatar string       `json:"avatar"`
+	Level  string       `json:"level"`
+	Space  AccountSpace `json:"space"`
 }
 
 type AccountSpace struct {
-	Total     SpaceAmount
-	Used      SpaceAmount
-	Remaining SpaceAmount
+	Total     SpaceAmount `json:"total"`
+	Used      SpaceAmount `json:"used"`
+	Remaining SpaceAmount `json:"remaining"`
 }
 
 type SpaceAmount struct {
-	Bytes     int64
-	Formatted string
+	Bytes     int64  `json:"bytes"`
+	Formatted string `json:"formatted"`
+}
+
+// NewAccountSpace converts provider byte counts to display values. Used space
+// can exceed the quota when a subscription expires.
+func NewAccountSpace(total, used int64) AccountSpace {
+	total, used = max(total, 0), max(used, 0)
+	amount := func(n int64) SpaceAmount { return SpaceAmount{Bytes: n, Formatted: FormatBytes(n)} }
+	return AccountSpace{Total: amount(total), Used: amount(used), Remaining: amount(max(total-used, 0))}
+}
+
+// FormatBytes renders a byte count with binary units for space displays.
+func FormatBytes(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB", "PB"}
+	value := float64(bytes)
+	index := 0
+	for value >= 1024 && index < len(units)-1 {
+		value /= 1024
+		index++
+	}
+	if index == 0 {
+		return fmt.Sprintf("%d %s", bytes, units[index])
+	}
+	return fmt.Sprintf("%.1f %s", value, units[index])
 }
 
 type wireSpaceAmount struct {

@@ -2,11 +2,13 @@ package pan
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 type OfflineTask struct {
@@ -38,6 +40,11 @@ type offlineTaskWire struct {
 	URL         string      `json:"url"`
 }
 
+// ClampProgress bounds a provider's percentage while retaining fractional progress.
+func ClampProgress[T int | float64](progress T) T {
+	return max(0, min(100, progress))
+}
+
 // 115 can return fractional percentages or numeric strings alongside integers.
 func (wire offlineTaskWire) task() (OfflineTask, error) {
 	var progress float64
@@ -51,9 +58,10 @@ func (wire offlineTaskWire) task() (OfflineTask, error) {
 			return OfflineTask{}, fmt.Errorf("115 returned non-finite offline progress")
 		}
 	}
+	progress = ClampProgress(progress)
 	return OfflineTask{
-		Hash: wire.Hash, Status: wire.Status, Progress: int(max(0, min(100, progress))),
-		RawProgress:     max(0, min(100, progress)),
+		Hash: strings.ToLower(wire.Hash), Status: wire.Status, Progress: int(progress),
+		RawProgress:     progress,
 		ProgressUnknown: wire.Progress == "",
 		FileID:          wire.FileID, DirectoryID: wire.DirectoryID, URL: wire.URL,
 	}, nil
@@ -74,8 +82,9 @@ func (client *Client) RemoveOffline(ctx context.Context, accessToken, hash strin
 }
 
 type OfflinePage struct {
-	PageCount int
-	Tasks     []OfflineTask
+	PageCount            int
+	Tasks                []OfflineTask
+	OmitsTargetDirectory bool
 }
 
 func (client *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID string) (string, error) {
@@ -108,7 +117,7 @@ func (client *Client) AddOffline(ctx context.Context, accessToken, uri, director
 	if item.Hash == "" {
 		return "", fmt.Errorf("115 offline submission is missing info_hash")
 	}
-	return item.Hash, nil
+	return strings.ToLower(item.Hash), nil
 }
 
 func (client *Client) OfflineTasks(ctx context.Context, accessToken string, page int) (OfflinePage, error) {
@@ -144,4 +153,22 @@ func (client *Client) OfflineTasks(ctx context.Context, accessToken string, page
 		pageResult.Tasks[i] = task
 	}
 	return pageResult, nil
+}
+
+// MagnetHash extracts the 40-digit BTIH used by offline task APIs.
+func MagnetHash(raw string) (string, bool) {
+	_, hash, ok := strings.Cut(strings.ToLower(strings.TrimSpace(raw)), "btih:")
+	if !ok {
+		return "", false
+	}
+	if end := strings.IndexAny(hash, "&?#"); end >= 0 {
+		hash = hash[:end]
+	}
+	if len(hash) != 40 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(hash); err != nil {
+		return "", false
+	}
+	return hash, true
 }

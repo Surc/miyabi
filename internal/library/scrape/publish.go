@@ -30,8 +30,9 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	if err != nil {
 		return fmt.Errorf("read cached fanart: %w", err)
 	}
-	// Verify current video locations before exporting local files.
-	directories, err := service.movieDirectories(ctx, sess, input.MetadataPayload, true)
+	// Reuse the short-lived directory cache to avoid re-listing shared folders,
+	// while verifying each target video's live remote position before export.
+	directories, err := service.Directories(ctx, sess, input.MetadataPayload)
 	if err != nil {
 		return err
 	}
@@ -108,6 +109,9 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 				service.dirMu.Unlock()
 				return &domain.RetryError{Cause: domain.E(domain.KindConflict, "媒体文件索引已更新，等待重新导出", nil)}
 			}
+			for i := range videos {
+				videos[i].ID = domain.FileReference(input.Source.AccountID, videos[i].ID)
+			}
 			return service.publishExport(ctx, cfg, job.ID, input, record, snapshot, videos, poster, fanart)
 		})
 	}); err != nil {
@@ -143,7 +147,7 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 		if record.ManualCode != input.ManualCode {
 			return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
 		}
-		files, err := service.db.File.Query().Where(movieFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
+		files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
 		if err != nil {
 			return err
 		}
@@ -171,6 +175,9 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 		// owner can still find and replace it.
 		if !exported {
 			return ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
+				if err := markMaleActors(ctx, tx, input.MaleActors); err != nil {
+					return err
+				}
 				if err := SaveMovieMetadata(ctx, tx, input.MovieID, input.Document); err != nil {
 					return err
 				}
@@ -215,6 +222,9 @@ func (service *Service) publishExport(ctx context.Context, cfg export.Config, jo
 	var publication *export.Publication
 	commitErr := ent.WithTx(ctx, service.db, func(tx *ent.Tx) error {
 		// Resolve the canonical NFO against the actor IDs this transaction commits.
+		if err := markMaleActors(ctx, tx, input.MaleActors); err != nil {
+			return err
+		}
 		if err := SaveMovieMetadata(ctx, tx, input.MovieID, input.Document); err != nil {
 			return err
 		}
@@ -247,7 +257,7 @@ func (service *Service) publishExport(ctx context.Context, cfg export.Config, jo
 				return err
 			}
 			if oldDir != "" {
-				if err := export.RemoveMedia(oldDir, oldCode); err != nil {
+				if _, err := removeExportFiles(ctx, tx.Client(), input.MovieID, oldDir, oldCode); err != nil {
 					return err
 				}
 			}

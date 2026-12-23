@@ -50,9 +50,8 @@ func NewFinder(proxyManager *netx.ProxyManager, opts ...FinderOption) *Finder {
 // Search returns the ranked candidates for a catalogue number. Release names
 // may decorate the number catalogue sites use (259LUXU-1899 for LUXU-1899),
 // so relaxed forms are queried only when the exact number finds nothing.
-func (f *Finder) Search(ctx context.Context, code string, uncensored bool) []Candidate {
-	candidates, _ := f.SearchWithConfig(ctx, code, uncensored, DefaultConfig())
-	return candidates
+func (f *Finder) Search(ctx context.Context, code string, uncensored bool) ([]Candidate, error) {
+	return f.SearchWithConfig(ctx, code, uncensored, DefaultConfig())
 }
 
 func (f *Finder) SearchWithConfig(ctx context.Context, code string, uncensored bool, config Config) ([]Candidate, error) {
@@ -82,12 +81,14 @@ func (f *Finder) search(ctx context.Context, query string, sources Sources) ([]C
 		candidates []Candidate
 		errs       []error
 		seen       = make(map[string]bool)
+		enabled    int
 	)
 	for _, provider := range f.providers {
 		id, name := providerSource(provider)
 		if !sources.enabled(id) {
 			continue
 		}
+		enabled++
 		wg.Go(func() {
 			results, err := provider.Search(ctx, query)
 			if err != nil {
@@ -107,7 +108,13 @@ func (f *Finder) search(ctx context.Context, query string, sources Sources) ([]C
 		})
 	}
 	wg.Wait()
-	return candidates, errors.Join(errs...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if enabled > 0 && len(errs) == enabled && len(candidates) == 0 {
+		return nil, fmt.Errorf("all subtitle providers failed for %q: %w", query, errors.Join(errs...))
+	}
+	return candidates, nil
 }
 
 func providerSource(provider Provider) (string, string) {

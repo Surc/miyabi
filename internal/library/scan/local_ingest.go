@@ -5,10 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
@@ -17,84 +17,206 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/localscanentry"
 	"github.com/ppxb/miyabi/internal/ent/movie"
+	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/nfo"
-	"github.com/ppxb/miyabi/internal/tasks"
 )
 
 const localScanBatchSize = 32
 
 type localMedia struct {
+	skip                            bool
 	path, name, code                string
 	size                            int64
 	nfoPath, posterPath, fanartPath string
 	subPaths                        []string
-	info                            map[string]fs.FileInfo
 	rel, fileID                     string
-	fingerprint                     string
-	importIncomplete                bool
-	indexed                         bool
-	rewritten                       bool
-	linked                          bool // fileID was read from a Miyabi .strm URL
+	signature                       string // sidecar fingerprint of the last applied import
+	linked                          bool   // fileID was read from a Miyabi .strm URL
+	fanartFailed                    bool   // fanart exists but could not be read, so the import must retry
 	document                        *nfo.Movie
 	artwork                         mediaimage.Artwork
 }
 
+// sidecarSignature fingerprints the NFO and artwork sidecars a local import
+// consumes. Size and modification time let a rescan skip reading and
+// re-encoding files that have not changed; the paths keep replacing one
+// sidecar with another detectable.
+func sidecarSignature(media *localMedia) string {
+	stamps := []string{
+		sidecarStamp(media.nfoPath),
+		sidecarStamp(media.posterPath),
+		sidecarStamp(media.fanartPath),
+	}
+	for _, p := range media.subPaths {
+		stamps = append(stamps, sidecarStamp(p))
+	}
+	return strings.Join(stamps, "\x00")
+}
+
+func sidecarStamp(path string) string {
+	if path == "" {
+		return "-"
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		// An unstattable sidecar never matches a recorded signature, so the
+		// import retries and reports the read error.
+		return "?"
+	}
+	return fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano())
+}
+
+// sidecarsApplied reports whether every sidecar that exists was imported. A
+// failure leaves the fingerprint unset so the next scan retries.
+func sidecarsApplied(media *localMedia, hasImages bool) bool {
+	if media.nfoPath != "" && media.document == nil {
+		return false
+	}
+	if media.fanartFailed {
+		return false
+	}
+	if hasImages && media.posterPath != "" && media.artwork == (mediaimage.Artwork{}) {
+		return false
+	}
+	return true
+}
+
 // identifyMedia derives the file identity; a Miyabi .strm names the file it plays.
-func identifyMedia(media *localMedia, cfg export.Config) error {
+func identifyMedia(rootDir string, media *localMedia, cfg export.Config) error {
 	if domain.IsSTRM(media.name) {
-		fileID, rewritten, err := export.RewriteSTRMFile(media.path, cfg)
+		id, rewritten, err := export.RewriteSTRMFile(media.path, cfg)
 		if err != nil {
-			return err
+			return fmt.Errorf("read local .strm %s: %w", media.path, err)
 		}
-		media.fileID, media.linked, media.rewritten = fileID, fileID != "", rewritten
+		media.fileID = id
 		if rewritten {
 			info, err := os.Stat(media.path)
 			if err != nil {
 				return err
 			}
 			media.size = info.Size()
-			media.fingerprint = localFingerprint(*media, info)
 		}
+		media.linked = media.fileID != ""
 	}
+	rel, err := filepath.Rel(rootDir, media.path)
+	if err != nil {
+		return fmt.Errorf("compute relative path for %s: %w", media.path, err)
+	}
+	media.rel = rel
 	if media.fileID == "" {
+		// Scan normalizes the root first, so the absolute path distinguishes
+		// identical relative names in different libraries without aliasing rescans.
 		media.fileID = localFileID(media.path)
 	}
 	return nil
 }
 
-// settledExports finds Miyabi's own exports of completed movies with cached
-// artwork. Importing them again only rewrites unchanged metadata and re-encodes
-// the exported JPEGs into new cache entries, which the next export writes back.
-func (s *LocalScanner) settledExports(ctx context.Context, batch []localMedia) (map[string]bool, error) {
-	if s.images == nil {
-		return nil, nil
-	}
-	var linked []string
+// Resolve a whole batch both before preparing sidecars and inside the write
+// transaction. A nil entry marks an ambiguous legacy link or a scoped link
+// whose source is missing. Neither may be rebound to another account.
+func localImportFiles(ctx context.Context, query *ent.FileQuery, batch []localMedia) (map[string]*ent.File, error) {
+	filters := make([]predicate.File, 0, len(batch))
+	files := make(map[string]*ent.File, len(batch))
+	var legacy []string
 	for _, media := range batch {
-		if media.linked && !media.indexed {
-			linked = append(linked, media.fileID)
+		account, id := domain.ParseFileReference(media.fileID)
+		if account == "" {
+			legacy = append(legacy, id)
+			continue
+		}
+		filters = append(filters, file.And(file.AccountIDEQ(account), file.FileIDEQ(id)))
+		if account != domain.LocalAccountID {
+			files[media.fileID] = nil
 		}
 	}
-	if len(linked) == 0 {
-		return nil, nil
+	if len(legacy) > 0 {
+		filters = append(filters, file.FileIDIn(legacy...))
 	}
-	records, err := s.db.File.Query().
-		Where(file.FileIDIn(linked...), file.HasMovieWith(movie.ScrapeStatusEQ(movie.ScrapeStatusDone))).
-		WithMovie().All(ctx)
+	if len(filters) == 0 {
+		return files, nil
+	}
+	records, err := query.Where(file.Or(filters...)).All(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("find completed exports: %w", err)
+		return nil, err
 	}
-	settled := make(map[string]bool, len(records))
+	byID := make(map[string]*ent.File, len(records))
 	for _, record := range records {
-		// Artwork outside the cache, or missing from it, is restored by the import.
-		if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err == nil && cached {
-			settled[record.FileID] = true
+		files[domain.FileReference(record.AccountID, record.FileID)] = record
+		if _, seen := byID[record.FileID]; seen {
+			byID[record.FileID] = nil
+		} else {
+			byID[record.FileID] = record
 		}
 	}
-	return settled, nil
+	for _, id := range legacy {
+		if record, ok := byID[id]; ok {
+			files[id] = record
+		}
+	}
+	return files, nil
+}
+
+// importDecisions finds the files whose sidecar preparation can be skipped
+// before the batch transaction: Miyabi's own exports of completed movies with
+// cached artwork, and files whose sidecars and cached artwork match what the
+// previous import applied. Importing them again would only rewrite unchanged
+// metadata and re-encode the exported JPEGs into new cache entries.
+func (s *LocalScanner) importDecisions(ctx context.Context, batch []localMedia, result *LocalScanResult) (settled, unchanged map[string]bool, err error) {
+	existing, err := localImportFiles(ctx, s.db.File.Query().WithMovie(), batch)
+	if err != nil {
+		return nil, nil, fmt.Errorf("find local import state: %w", err)
+	}
+	settled = make(map[string]bool, len(existing))
+	unchanged = make(map[string]bool, len(existing))
+	for i := range batch {
+		media := &batch[i]
+		record := existing[media.fileID]
+		if record == nil || record.Edges.Movie == nil {
+			continue
+		}
+		if media.linked && s.images != nil && record.Edges.Movie.ScrapeStatus == movie.ScrapeStatusDone {
+			// Artwork outside the cache, or missing from it, is restored by the import.
+			if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err == nil && cached {
+				settled[media.fileID] = true
+				continue
+			}
+		}
+		// Manual corrections override sidecars, so decoding them is wasted work.
+		if record.Edges.Movie.ManualCode != "" {
+			unchanged[media.fileID] = true
+			continue
+		}
+		if record.SidecarSignature != media.signature || sidecarFactsChanged(media, record) {
+			continue
+		}
+		if media.posterPath != "" && s.images != nil {
+			if cached, err := s.images.Exists(scrape.MovieArtwork(record.Edges.Movie)); err != nil || !cached {
+				continue
+			}
+		}
+		unchanged[media.fileID] = true
+		if len(media.subPaths) == 0 && record.Edges.Movie.Code == media.code {
+			if record.Edges.Movie.ScrapeStatus == movie.ScrapeStatusPending {
+				result.addPending(record.Edges.Movie.ID)
+			}
+			media.skip = true
+		}
+	}
+	return settled, unchanged, nil
+}
+
+// sidecarFactsChanged reports whether a file row still describes the local
+// file. Rows for the file a .strm plays are refreshed from the cloud, not the
+// local walk.
+func sidecarFactsChanged(media *localMedia, record *ent.File) bool {
+	referencesLocal := media.linked && strings.HasPrefix(media.fileID, domain.LocalFileIDPrefix)
+	if record.AccountID != domain.LocalAccountID || referencesLocal {
+		return false
+	}
+	return record.Name != media.name || record.Size != media.size || record.Path != media.path
 }
 
 // Prepare sidecars and artwork before taking SQLite's writer lock. Only one
@@ -106,10 +228,8 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) erro
 	if media.nfoPath != "" {
 		body, err := os.ReadFile(media.nfoPath)
 		if err != nil {
-			media.importIncomplete = true
 			slog.WarnContext(ctx, "failed to read local NFO", "path", media.nfoPath, "error", err)
 		} else if doc, err := nfo.Decode(body); err != nil {
-			media.importIncomplete = true
 			slog.WarnContext(ctx, "failed to decode local NFO", "path", media.nfoPath, "error", err)
 		} else {
 			doc.Code = codeid.Normalize(doc.Code)
@@ -121,37 +241,48 @@ func (s *LocalScanner) prepareMedia(ctx context.Context, media *localMedia) erro
 	}
 	if s.images != nil && media.posterPath != "" {
 		poster, err := os.ReadFile(media.posterPath)
-		media.importIncomplete = media.importIncomplete || err != nil
-		if len(poster) > 0 {
+		if err != nil {
+			slog.WarnContext(ctx, "failed to read local poster", "path", media.posterPath, "error", err)
+		} else if len(poster) == 0 {
+			slog.WarnContext(ctx, "local poster is empty", "path", media.posterPath)
+		} else {
 			var fanart []byte
 			if media.fanartPath != "" {
-				fanart, err = os.ReadFile(media.fanartPath)
-				media.importIncomplete = media.importIncomplete || err != nil
+				read, readErr := os.ReadFile(media.fanartPath)
+				if readErr != nil {
+					// The poster fallback below keeps the artwork behavior, but an
+					// unreadable sidecar must leave the fingerprint unset to retry.
+					slog.WarnContext(ctx, "failed to read local fanart", "path", media.fanartPath, "error", readErr)
+					media.fanartFailed = true
+				} else {
+					fanart = read
+				}
 			}
 			var artwork mediaimage.Artwork
+			var restoreErr error
 			if len(fanart) > 0 {
-				artwork, err = s.images.Restore(poster, fanart)
+				artwork, restoreErr = s.images.Restore(poster, fanart)
 			} else {
-				artwork, err = s.images.Restore(poster, poster)
+				artwork, restoreErr = s.images.Restore(poster, poster)
 			}
-			if err == nil {
-				media.artwork = artwork
+			if restoreErr != nil {
+				slog.WarnContext(ctx, "failed to restore local artwork",
+					"poster", media.posterPath, "fanart", media.fanartPath, "error", restoreErr)
 			} else {
-				media.importIncomplete = true
+				media.artwork = artwork
 			}
 		}
 	}
 	return ctx.Err()
 }
 
-// The canonical absolute path distinguishes identical names in different libraries.
 func localFileID(path string) string {
 	hash := sha256.Sum256([]byte(path))
 	return domain.LocalFileIDPrefix + hex.EncodeToString(hash[:16])
 }
 
-func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, fromExport bool, batch []localMedia, result *LocalScanResult) error {
-	if s.exports == nil || !fromExport {
+func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, batch []localMedia, result *LocalScanResult) error {
+	if s.exports == nil || !result.fromExport {
 		return s.importBatch(ctx, rootDir, batch, result, export.Config{})
 	}
 	return s.exports.WithConfig(func(cfg export.Config) error {
@@ -170,33 +301,69 @@ func (s *LocalScanner) ingestBatch(ctx context.Context, rootDir string, fromExpo
 }
 
 func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []localMedia, result *LocalScanResult, cfg export.Config) error {
-	if err := tasks.Checkpoint(ctx, s.db); err != nil {
-		return err
+	// A resume walks the complete tree for stale-file reconciliation, but
+	// never replays a committed path from this task. Process new paths normally.
+	if result.resume != "" {
+		var paths []string
+		for i := range batch {
+			p := batch[i].path
+			if filepath.Dir(p) < filepath.Dir(result.resume) || (filepath.Dir(p) == filepath.Dir(result.resume) && p <= result.resume) {
+				rel, err := filepath.Rel(rootDir, p)
+				if err != nil {
+					return err
+				}
+				paths = append(paths, rel)
+			}
+		}
+		if len(paths) > 0 {
+			entries, err := s.db.LocalScanEntry.Query().Where(localscanentry.RootEQ(rootDir), localscanentry.PathIn(paths...)).WithFile(func(q *ent.FileQuery) { q.WithMovie() }).All(ctx)
+			if err != nil {
+				return err
+			}
+			committed := map[string]bool{}
+			for _, entry := range entries {
+				if f := entry.Edges.File; f != nil && f.Edges.Movie != nil {
+					committed[filepath.Join(rootDir, entry.Path)] = true
+					if f.Edges.Movie.ScrapeStatus == movie.ScrapeStatusPending {
+						result.addPending(f.Edges.Movie.ID)
+					}
+				}
+			}
+			batch = slices.DeleteFunc(slices.Clone(batch), func(m localMedia) bool { return committed[m.path] })
+			if len(batch) == 0 {
+				return nil
+			}
+		}
 	}
-	codes, fileIDs := make([]string, len(batch)), make([]string, len(batch))
+	codes := make([]string, len(batch))
 	for i := range batch {
-		if err := identifyMedia(&batch[i], cfg); err != nil {
+		if err := identifyMedia(rootDir, &batch[i], cfg); err != nil {
 			return err
 		}
-		codes[i], fileIDs[i] = batch[i].code, batch[i].fileID
+		codes[i] = batch[i].code
+		batch[i].signature = sidecarSignature(&batch[i]) + "\x00" + sidecarStamp(batch[i].path)
 	}
-	settled, err := s.settledExports(ctx, batch)
+	settled, unchanged, err := s.importDecisions(ctx, batch, result)
 	if err != nil {
 		return err
 	}
+	batch = slices.DeleteFunc(slices.Clone(batch), func(m localMedia) bool { return m.skip })
+	if len(batch) == 0 {
+		return nil
+	}
 	if s.images != nil {
 		for _, media := range batch {
-			if media.posterPath != "" && (media.indexed || !settled[media.fileID]) {
-				if err := s.images.LockArtwork(ctx); err != nil {
+			if media.posterPath != "" && !settled[media.fileID] && !unchanged[media.fileID] {
+				if err := s.images.RLockArtwork(ctx); err != nil {
 					return err
 				}
-				defer s.images.UnlockArtwork()
+				defer s.images.RUnlockArtwork()
 				break
 			}
 		}
 	}
 	for i := range batch {
-		if !batch[i].indexed && settled[batch[i].fileID] {
+		if settled[batch[i].fileID] || unchanged[batch[i].fileID] {
 			continue
 		}
 		if err := s.prepareMedia(ctx, &batch[i]); err != nil {
@@ -205,15 +372,13 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 	}
 	var added, nfoRead int
 	err = ent.WithTx(ctx, s.db, func(tx *ent.Tx) error {
-		records, err := tx.File.Query().Where(file.FileIDIn(fileIDs...)).All(ctx)
+		files, err := localImportFiles(ctx, tx.File.Query(), batch)
 		if err != nil {
 			return err
 		}
-		files := make(map[string]*ent.File, len(records))
 		var associatedIDs []int
-		for _, record := range records {
-			files[record.FileID] = record
-			if record.MovieID != nil {
+		for _, media := range batch {
+			if record := files[media.fileID]; record != nil && record.MovieID != nil {
 				associatedIDs = append(associatedIDs, *record.MovieID)
 			}
 		}
@@ -222,11 +387,15 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			return err
 		}
 		manualMovies := make(map[int]bool)
-		movieIDs := append([]int(nil), associatedIDs...)
+		var movieIDs []int
+		seenMovies := make(map[int]bool)
 		for _, group := range matcher {
 			for _, record := range group {
 				manualMovies[record.ID] = record.ManualCode != ""
-				movieIDs = append(movieIDs, record.ID)
+				if !seenMovies[record.ID] {
+					seenMovies[record.ID] = true
+					movieIDs = append(movieIDs, record.ID)
+				}
 			}
 		}
 		subtitles, err := loadLocalSubtitleIndex(ctx, tx, movieIDs)
@@ -234,24 +403,26 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			return err
 		}
 		directories := make(map[string]bool)
-		entries := make([]*ent.LocalScanEntryCreate, 0, len(batch))
-		remember := func(media localMedia, id int) {
-			if !media.importIncomplete {
-				entries = append(entries, tx.LocalScanEntry.Create().SetRoot(rootDir).
-					SetPath(media.rel).SetFingerprint(media.fingerprint).SetFileID(id))
-			}
-		}
+		var entries []*ent.LocalScanEntryCreate
 		for _, media := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			existing := files[media.fileID]
+			existing, matched := files[media.fileID]
+			if matched && existing == nil {
+				slog.WarnContext(ctx, "skip STRM with missing or ambiguous file reference", "name", media.name)
+				continue
+			}
 			// A .strm exported for a local file names that file's row; it must not
 			// move the row onto the .strm, or local playback reads the .strm instead.
 			referencesLocal := media.linked && strings.HasPrefix(media.fileID, domain.LocalFileIDPrefix)
+			if existing != nil && media.linked && existing.AccountID == domain.LocalAccountID && existing.RootID != rootDir && existing.RootID != domain.LocalAccountID {
+				// A relay to another local library must never transfer that file's ownership.
+				continue
+			}
 			if existing != nil && existing.AccountID == domain.LocalAccountID && !referencesLocal &&
-				(existing.Name != media.name || existing.Size != media.size || existing.Path != media.path) {
-				updated, err := tx.File.UpdateOneID(existing.ID).SetName(media.name).SetSize(media.size).SetPath(media.path).Save(ctx)
+				(existing.RootID != rootDir || existing.Name != media.name || existing.Size != media.size || existing.Path != media.path) {
+				updated, err := tx.File.UpdateOneID(existing.ID).SetRootID(rootDir).SetName(media.name).SetSize(media.size).SetPath(media.path).Save(ctx)
 				if err != nil {
 					return err
 				}
@@ -259,22 +430,37 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			}
 			// A stale exported NFO must not undo a manual correction or reassign its files.
 			if existing != nil && existing.MovieID != nil && manualMovies[*existing.MovieID] {
-				remember(media, existing.ID)
 				continue
-			}
-			if media.rewritten {
-				directories[filepath.Dir(media.path)] = true
 			}
 			// Unchanged Miyabi output for a completed movie: its sidecars were not
 			// read and Emby already has the directory.
-			if !media.indexed && settled[media.fileID] && existing != nil && existing.MovieID != nil {
+			if settled[media.fileID] && existing != nil && existing.MovieID != nil {
 				for _, subPath := range media.subPaths {
 					if err := indexLocalSubtitle(ctx, tx, subtitles, *existing.MovieID, subPath); err != nil {
 						return err
 					}
 				}
-				remember(media, existing.ID)
 				continue
+			}
+			// Sidecars and cached artwork match the previous import, so the movie
+			// and its Emby entry are already current.
+			if unchanged[media.fileID] && existing != nil && existing.MovieID != nil {
+				if current := matcher.find(media.code); current != nil && current.ID == *existing.MovieID {
+					if media.document == nil && current.ScrapeStatus == movie.ScrapeStatusPending {
+						result.addPending(current.ID)
+					}
+					for _, subPath := range media.subPaths {
+						if err := indexLocalSubtitle(ctx, tx, subtitles, current.ID, subPath); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
+			result.ImportedFiles++
+			signature := ""
+			if sidecarsApplied(&media, s.images != nil) {
+				signature = media.signature
 			}
 			record := matcher.find(media.code)
 			if record == nil {
@@ -293,8 +479,10 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 				nfoRead++
 				var current *ent.Movie
 				if err := scrape.SaveMovieMetadata(ctx, tx, record.ID, *media.document); err != nil {
-					media.importIncomplete = true
 					slog.WarnContext(ctx, "failed to save movie metadata from local NFO", "path", media.nfoPath, "error", err)
+					// Leave the fingerprint unset so the next scan retries the NFO
+					// instead of permanently skipping a previously failed update.
+					signature = ""
 					// Even a rejected NFO may have changed fields before a later write failed.
 					current, err = tx.Movie.Get(ctx, record.ID)
 					if err != nil {
@@ -321,14 +509,14 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 			}
 			if existing == nil {
 				created, err := tx.File.Create().SetFileID(media.fileID).SetName(media.name).SetSize(media.size).
-					SetAccountID(domain.LocalAccountID).SetRootID(domain.LocalAccountID).
-					SetPath(media.path).SetMovieID(record.ID).Save(ctx)
+					SetAccountID(domain.LocalAccountID).SetRootID(rootDir).
+					SetPath(media.path).SetMovieID(record.ID).SetSidecarSignature(signature).Save(ctx)
 				if err != nil {
 					return err
 				}
 				files[media.fileID] = created
-			} else if existing.MovieID == nil || *existing.MovieID != record.ID {
-				updated, err := tx.File.UpdateOneID(existing.ID).SetMovieID(record.ID).Save(ctx)
+			} else if existing.MovieID == nil || *existing.MovieID != record.ID || existing.SidecarSignature != signature {
+				updated, err := tx.File.UpdateOneID(existing.ID).SetMovieID(record.ID).SetSidecarSignature(signature).Save(ctx)
 				if err != nil {
 					return err
 				}
@@ -339,12 +527,14 @@ func (s *LocalScanner) importBatch(ctx context.Context, rootDir string, batch []
 					return err
 				}
 			}
-			remember(media, files[media.fileID].ID)
+			if signature != "" {
+				digest := sha256.Sum256([]byte(signature))
+				entries = append(entries, tx.LocalScanEntry.Create().SetRoot(rootDir).SetPath(media.rel).SetFingerprint(hex.EncodeToString(digest[:])).SetFileID(files[media.fileID].ID))
+			}
 			directories[filepath.Dir(media.path)] = true
 		}
 		if len(entries) > 0 {
-			if err := tx.LocalScanEntry.CreateBulk(entries...).OnConflictColumns(localscanentry.FieldRoot, localscanentry.FieldPath).
-				UpdateNewValues().UpdateFileID().Exec(ctx); err != nil {
+			if err := tx.LocalScanEntry.CreateBulk(entries...).OnConflictColumns(localscanentry.FieldRoot, localscanentry.FieldPath).UpdateNewValues().UpdateFileID().Exec(ctx); err != nil {
 				return fmt.Errorf("save local scan index: %w", err)
 			}
 		}

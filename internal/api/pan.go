@@ -12,20 +12,21 @@ import (
 type DriveManager interface {
 	Accounts(context.Context) ([]drive.AccountStatus, error)
 	AccountStatusFor(context.Context, string) (drive.AccountStatus, error)
-	BeginLogin(context.Context) (drive.LoginSession, error)
-	LoginStatus(context.Context, string) (drive.LoginStatus, error)
-	BeginGuangyaLogin(context.Context) (drive.GuangyaLoginSession, error)
-	GuangyaLoginStatus(context.Context, string) (drive.LoginStatus, error)
-	BeginPikPakLogin(context.Context) (drive.PikPakLoginSession, error)
-	PikPakLoginStatus(context.Context, string) (drive.LoginStatus, error)
+	BeginLogin(context.Context, string) (drive.LoginSession, error)
+	LoginStatus(context.Context, string, string) (drive.LoginStatus, error)
 	DisconnectAccount(context.Context, string) error
 	FilesFor(context.Context, string, string, int) (pan.FilePage, error)
-	SelectDirectoryForAccount(context.Context, string, string) (domain.LibraryDirectory, error)
+	SetMountsForAccount(context.Context, string, []string) ([]domain.LibraryDirectory, error)
 	ClearDirectoryForAccount(context.Context, string) error
 }
 
+type panLoginStartURI struct {
+	Provider string `uri:"provider" binding:"required,oneof=115 guangya pikpak"`
+}
+
 type panLoginURI struct {
-	ID string `uri:"id" binding:"required,uuid4"`
+	Provider string `uri:"provider" binding:"required,oneof=115 guangya pikpak"`
+	ID       string `uri:"id" binding:"required,uuid4"`
 }
 
 type panAccountURI struct {
@@ -37,22 +38,14 @@ type panFilesQuery struct {
 	Page        int    `form:"page,default=1" binding:"min=1"`
 }
 
-type panDirectoryInput struct {
-	ID string `json:"id" binding:"required"`
+type panMountsInput struct {
+	IDs []string `json:"ids"`
 }
 
 func panAccountsHandler(pan DriveManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		accounts, err := pan.Accounts(c.Request.Context())
-		if err != nil {
-			c.Error(err)
-			return
-		}
-		result := make([]panAccountStatusResponse, len(accounts))
-		for i, account := range accounts {
-			result[i] = accountResponse(account)
-		}
-		respond(c, result, nil)
+		respond(c, accounts, err)
 	}
 }
 
@@ -63,7 +56,22 @@ func panAccountStatusHandler(pan DriveManager) gin.HandlerFunc {
 			return
 		}
 		status, err := pan.AccountStatusFor(c.Request.Context(), uri.AccountID)
-		respond(c, accountResponse(status), err)
+		respond(c, status, err)
+	}
+}
+
+type panFilePageResponse struct {
+	Files []pan.File      `json:"files"`
+	Path  []pan.Directory `json:"path"`
+	Total int             `json:"total"`
+	Page  int             `json:"page"`
+	Limit int             `json:"limit"`
+}
+
+func filesResponse(page pan.FilePage, pageNumber int) panFilePageResponse {
+	return panFilePageResponse{
+		Files: page.Files, Path: page.Path, Total: page.Total,
+		Page: pageNumber, Limit: drive.FilesPageSize,
 	}
 }
 
@@ -78,26 +86,26 @@ func panAccountFilesHandler(pan DriveManager) gin.HandlerFunc {
 			return
 		}
 		files, err := pan.FilesFor(c.Request.Context(), uri.AccountID, query.DirectoryID, query.Page)
-		respond(c, filesResponse(files), err)
+		respond(c, filesResponse(files, query.Page), err)
 	}
 }
 
-func panAccountSelectDirectoryHandler(pan DriveManager) gin.HandlerFunc {
+func panAccountSetMountsHandler(pan DriveManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[panAccountURI](c)
 		if !ok {
 			return
 		}
-		input, ok := bindJSON[panDirectoryInput](c)
+		input, ok := bindJSON[panMountsInput](c)
 		if !ok {
 			return
 		}
-		directory, err := pan.SelectDirectoryForAccount(c.Request.Context(), uri.AccountID, input.ID)
-		respond(c, directory, err)
+		directories, err := pan.SetMountsForAccount(c.Request.Context(), uri.AccountID, input.IDs)
+		respond(c, directories, err)
 	}
 }
 
-func panAccountClearDirectoryHandler(pan DriveManager) gin.HandlerFunc {
+func panAccountClearMountsHandler(pan DriveManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[panAccountURI](c)
 		if !ok {
@@ -119,7 +127,11 @@ func panAccountDisconnectHandler(pan DriveManager) gin.HandlerFunc {
 
 func panBeginLoginHandler(pan DriveManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		session, err := pan.BeginLogin(c.Request.Context())
+		uri, ok := bindURI[panLoginStartURI](c)
+		if !ok {
+			return
+		}
+		session, err := pan.BeginLogin(c.Request.Context(), uri.Provider)
 		respond(c, session, err)
 	}
 }
@@ -130,43 +142,7 @@ func panLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		status, err := pan.LoginStatus(c.Request.Context(), uri.ID)
-		respond(c, status, err)
-	}
-}
-
-func panBeginGuangyaLoginHandler(pan DriveManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		session, err := pan.BeginGuangyaLogin(c.Request.Context())
-		respond(c, session, err)
-	}
-}
-
-func panGuangyaLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		uri, ok := bindURI[panLoginURI](c)
-		if !ok {
-			return
-		}
-		status, err := pan.GuangyaLoginStatus(c.Request.Context(), uri.ID)
-		respond(c, status, err)
-	}
-}
-
-func panBeginPikPakLoginHandler(pan DriveManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		session, err := pan.BeginPikPakLogin(c.Request.Context())
-		respond(c, session, err)
-	}
-}
-
-func panPikPakLoginStatusHandler(pan DriveManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		uri, ok := bindURI[panLoginURI](c)
-		if !ok {
-			return
-		}
-		status, err := pan.PikPakLoginStatus(c.Request.Context(), uri.ID)
+		status, err := pan.LoginStatus(c.Request.Context(), uri.Provider, uri.ID)
 		respond(c, status, err)
 	}
 }

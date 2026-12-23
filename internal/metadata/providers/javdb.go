@@ -16,6 +16,7 @@ import (
 // The catalogue owns its clients and cache; this adapter does not close them.
 type JavDBCatalogue interface {
 	ResolveMovieID(context.Context, string) (string, error)
+	SearchJavDBMovieID(context.Context, string) (string, error)
 	CatalogueDetail(context.Context, string) (domain.MovieDetail, error)
 	RefreshCatalogueDetail(context.Context, string) (domain.MovieDetail, error)
 	Media(context.Context, string) (domain.Media, error)
@@ -32,10 +33,17 @@ func (s *JavDB) Media(ctx context.Context, url string) (domain.Media, error) {
 
 func (s *JavDB) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	code := codeid.Normalize(ref.Code)
-	id := strings.TrimSpace(ref.JavDBID)
+	id := strings.TrimSpace(ref.JavdbID)
 	if id == "" {
 		var err error
-		id, err = s.catalogue.ResolveMovieID(ctx, code)
+		if ref.SearchJavDB {
+			id, err = s.catalogue.SearchJavDBMovieID(ctx, code)
+		} else {
+			id, err = s.catalogue.ResolveMovieID(ctx, code)
+		}
+		if id == "" && err == nil {
+			return domain.MovieMetadata{}, metadata.ErrNotFound
+		}
 		if errors.Is(err, javdb.ErrMovieNotFound) {
 			return domain.MovieMetadata{}, metadata.ErrNotFound
 		}

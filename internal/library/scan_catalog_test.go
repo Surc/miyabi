@@ -166,6 +166,12 @@ func TestCatalogScanDefersMovieFolderContents(t *testing.T) {
 	lib, _, _ := libraryFixture(t)
 	ctx := t.Context()
 	source := firstMountedSource(t, lib.drive)
+	// Both the placeholder and the video returned by the listing collide.
+	other := lib.database.Movie.Create().SetCode("OTHER-002").SaveX(ctx)
+	for _, id := range []string{"dir-a", "video-a"} {
+		lib.database.File.Create().SetAccountID("other").SetRootID(source.Directory.ID).
+			SetFileID(id).SetIsFolder(id == "dir-a").SetMovieID(other.ID).SetName("other").SetSize(0).ExecX(ctx)
+	}
 	lib.scanner = scan.New(lib.drive, lib.database, lib.images, lib.tasks, export.NewManager(export.Config{}), func(context.Context) error { return nil })
 
 	client := stubOf(t, lib.drive)
@@ -200,18 +206,25 @@ func TestCatalogScanDefersMovieFolderContents(t *testing.T) {
 	if err := lib.Scan(ctx, tasks.Job{ID: record.ID, Payload: record.Payload}); err != nil {
 		t.Fatal(err)
 	}
+	// The placeholder is a committed library change; listing caches keyed on
+	// the library revision must refresh even though cloud scans only publish
+	// progress notifications elsewhere.
+	if got := lib.tasks.Revisions().Library; got != 1 {
+		t.Fatalf("library revision = %d, want 1 after folder placeholder", got)
+	}
 	if folderCalls != 0 {
 		t.Fatalf("catalog scan listed %d movie folders; want 0", folderCalls)
 	}
-	film := lib.database.Movie.Query().OnlyX(ctx)
+	current := lib.database.File.Query().Where(file.AccountIDEQ(source.AccountID))
+	placeholder := current.Clone().Where(file.IsFolderEQ(true)).OnlyX(ctx)
+	film := placeholder.QueryMovie().OnlyX(ctx)
 	if film.Code != "ABC-001" {
 		t.Fatalf("movie code = %q, want ABC-001", film.Code)
 	}
-	placeholder := lib.database.File.Query().Where(file.IsFolderEQ(true)).OnlyX(ctx)
 	if placeholder.FileID != "dir-a" || placeholder.MovieID == nil || *placeholder.MovieID != film.ID {
 		t.Fatalf("folder placeholder = %+v", placeholder)
 	}
-	if got := lib.database.File.Query().Where(file.IsFolderEQ(false)).CountX(ctx); got != 0 {
+	if got := current.Clone().Where(file.IsFolderEQ(false)).CountX(ctx); got != 0 {
 		t.Fatalf("catalog scan indexed %d real files; want 0", got)
 	}
 
@@ -219,17 +232,47 @@ func TestCatalogScanDefersMovieFolderContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := drive.ResolveFolder(ctx, sess, source, film.ID, "dir-a", "/Movies/ABC-001"); err != nil {
+	if _, err := drive.ResolveFolder(ctx, sess, source, film.ID, placeholder); err != nil {
 		t.Fatal(err)
 	}
 	if folderCalls != 1 {
 		t.Fatalf("folder resolution calls = %d, want 1", folderCalls)
 	}
-	actual := lib.database.File.Query().Where(file.FileIDEQ("video-a")).OnlyX(ctx)
+	actual := lib.database.File.Query().Where(file.AccountIDEQ(source.AccountID), file.FileIDEQ("video-a")).OnlyX(ctx)
 	if actual.IsFolder || actual.MovieID == nil || *actual.MovieID != film.ID {
 		t.Fatalf("resolved video = %+v", actual)
 	}
-	if got := lib.database.File.Query().Where(file.IsFolderEQ(true)).CountX(ctx); got != 0 {
+	if got := lib.database.File.Query().Where(file.AccountIDEQ(source.AccountID), file.IsFolderEQ(true)).CountX(ctx); got != 0 {
 		t.Fatalf("%d folder placeholders remain after resolution", got)
+	}
+	if got := lib.database.File.Query().Where(file.AccountIDEQ("other"), file.MovieIDEQ(other.ID)).CountX(ctx); got != 2 {
+		t.Fatal("folder resolution changed another account's records")
+	}
+}
+
+func TestEmptyFolderResolutionExpiresOnRescan(t *testing.T) {
+	lib, _, _ := libraryFixture(t)
+	ctx := t.Context()
+	source := firstMountedSource(t, lib.drive)
+	sess, err := lib.drive.OpenSource(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	stubOf(t, lib.drive).list = func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		calls++
+		return pan.FilePage{Path: []pan.Directory{{ID: source.Directory.ID}, {ID: "folder"}}}, nil
+	}
+	movie := lib.database.Movie.Create().SetCode("ABC-001").SaveX(ctx)
+	folder := lib.database.File.Create().SetFileID("folder").SetIsFolder(true).SetName("ABC-001").SetSize(0).
+		SetAccountID(source.AccountID).SetRootID(source.Directory.ID).SetMovieID(movie.ID).SetPath("/Movies/ABC-001").SaveX(ctx)
+	for _, scan := range []string{"first", "first", "second"} {
+		folder.ScanID = scan
+		if _, err := drive.ResolveFolder(ctx, sess, source, movie.ID, folder); domain.KindOf(err) != domain.KindNotFound {
+			t.Fatalf("expected empty folder, got %v", err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("folder listings = %d, want 2", calls)
 	}
 }

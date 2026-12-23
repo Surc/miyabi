@@ -31,7 +31,7 @@ func (service *Service) subtitleTask(input MetadataPayload, videos []pan.File) *
 	if service.subtitles == nil {
 		return nil
 	}
-	return service.subtitleTaskWithConfig(input, videos, service.exportConfig())
+	return service.subtitleTaskWithConfig(input, videos, service.exportMgr.Config())
 }
 
 func (service *Service) subtitleTaskWithConfig(input MetadataPayload, videos []pan.File, cfg export.Config) *SubtitleTask {

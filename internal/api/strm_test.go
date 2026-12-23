@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,53 +12,52 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/strm"
 )
 
-type strmRelayStub struct {
-	streamURL   string
-	streamErr   error
-	headHeaders http.Header
-	headStatus  int
-	headErr     error
-	probeCalls  int
-	probeFileID string
+type strmStreamStub struct {
+	stub   *strmRelayStub
+	fileID string
 }
 
-func (s *strmRelayStub) StreamURL(ctx context.Context, fileID, userAgent string) (string, error) {
-	if s.streamErr != nil {
-		return "", s.streamErr
-	}
-	return s.streamURL, nil
-}
+func (s *strmStreamStub) URL() string { return s.stub.streamURL }
 
-func (s *strmRelayStub) MPVTargets(ctx context.Context, fileID, provider string, local bool, base, token, userAgent string) (string, string) {
-	if local {
-		return withToken(base+"/api/play-local/"+fileID, token), ""
-	}
-	relayURL := withToken(base+"/api/strm/play/"+fileID, token)
-	if provider == "guangya" {
-		if direct, err := s.StreamURL(ctx, fileID, userAgent); err == nil && direct != "" {
-			return direct, relayURL
-		}
-	}
-	return relayURL, relayURL
-}
-
-func (s *strmRelayStub) Probe(ctx context.Context, fileID, address string, headers http.Header) (*http.Response, error) {
-	s.probeCalls++
-	s.probeFileID = fileID
-	if s.headErr != nil {
-		return nil, s.headErr
+func (s *strmStreamStub) Probe(ctx context.Context, headers http.Header) (*http.Response, error) {
+	s.stub.probeCalls++
+	s.stub.probeFileID = s.fileID
+	if s.stub.headErr != nil {
+		return nil, s.stub.headErr
 	}
 	res := &http.Response{
-		StatusCode: s.headStatus,
-		Header:     s.headHeaders,
+		StatusCode: s.stub.headStatus,
+		Header:     s.stub.headHeaders,
 		Body:       io.NopCloser(strings.NewReader("")),
 	}
 	if res.StatusCode == 0 {
 		res.StatusCode = http.StatusOK
 	}
 	return res, nil
+}
+
+type strmRelayStub struct {
+	streamURL    string
+	streamErr    error
+	resolveCalls int
+	headHeaders  http.Header
+	headStatus   int
+	headErr      error
+	probeCalls   int
+	probeFileID  string
+}
+
+func (s *strmRelayStub) Resolve(ctx context.Context, fileID, userAgent string) (strm.Stream, error) {
+	s.resolveCalls++
+	if s.streamErr != nil {
+		return nil, s.streamErr
+	}
+	return &strmStreamStub{stub: s, fileID: fileID}, nil
 }
 
 type localFilePlayStub struct {
@@ -196,6 +196,27 @@ func TestSTRMStreamHandlerForwardsHEAD(t *testing.T) {
 	if stub.probeFileID != "12345" {
 		t.Fatalf("probe file ID = %q, want the request file ID", stub.probeFileID)
 	}
+	if stub.resolveCalls != 1 {
+		t.Fatalf("relay resolved %d times, want 1", stub.resolveCalls)
+	}
+}
+
+func TestSTRMStreamHandlerRejectsEmptyStream(t *testing.T) {
+	stub := &strmRelayStub{streamErr: domain.E(domain.KindUpstream, "未能获取到可播放的视频流", nil)}
+	router := NewRouter(Dependencies{
+		Access: NewAccessGateService("", ""),
+		STRM:   stub,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/strm/play/12345", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+	if location := rec.Header().Get("Location"); location != "" {
+		t.Fatalf("empty-stream error redirected to %q", location)
+	}
 }
 
 func TestSTRMStreamHandlerTokenAuthentication(t *testing.T) {
@@ -276,5 +297,44 @@ func TestSTRMStreamHandlerAcceptsSignedInSessionsBehindTheAccessGate(t *testing.
 				t.Fatalf("status = %d, want %d", response.Code, scenario.status)
 			}
 		})
+	}
+}
+
+func TestSTRMStreamHandlerLogsHEADProbeFailure(t *testing.T) {
+	stub := &strmRelayStub{
+		streamURL: "https://cdn.115.com/video.mp4",
+		headErr:   errors.New("probe failed"),
+	}
+	router := NewRouter(Dependencies{
+		Access: NewAccessGateService("", ""),
+		STRM:   stub,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/api/strm/play/12345", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != stub.streamURL {
+		t.Fatalf("status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if !strings.Contains(logs.String(), "probe upstream stream failed") || !strings.Contains(logs.String(), "probe failed") {
+		t.Fatalf("probe failure not logged: %q", logs.String())
+	}
+}
+
+func TestPlayLocalMissingFileReturnsNotFound(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.mp4")
+	router := NewRouter(Dependencies{
+		Access: NewAccessGateService("", ""),
+		Play:   localFilePlayStub{path: missing},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/play-local/local-abc", nil))
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "本地视频文件不存在") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 }

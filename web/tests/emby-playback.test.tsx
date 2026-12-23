@@ -53,9 +53,9 @@ test('the ready button launches the play intent synchronously as an anchor', () 
 function findAnchor(
   node: ReactNode
 ): ReactElement<{ onClick: (event: MouseEvent) => void }> | undefined {
-  if (!isValidElement<{ children?: ReactNode }>(node)) return
+  if (!isValidElement<{ children?: ReactNode; render?: ReactNode }>(node)) return
   if (node.type === 'a') return node as ReactElement<{ onClick: (event: MouseEvent) => void }>
-  for (const child of Children.toArray(node.props.children)) {
+  for (const child of Children.toArray([node.props.render, node.props.children])) {
     const found = findAnchor(child)
     if (found) return found
   }

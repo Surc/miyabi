@@ -66,6 +66,11 @@ func (goldenDiscover) Browse(context.Context, domain.BrowseOptions) ([]catalogue
 	}, nil
 }
 
+func (goldenDiscover) BrowsePage(ctx context.Context, options domain.BrowseOptions) (catalogue.MoviePage, error) {
+	movies, err := goldenDiscover{}.Browse(ctx, options)
+	return catalogue.MoviePage{Movies: movies, HasMore: false}, err
+}
+
 func (stub goldenDiscover) Search(context.Context, string, domain.SearchOptions) ([]catalogue.Movie, error) {
 	return stub.Browse(context.Background(), domain.BrowseOptions{})
 }
@@ -113,10 +118,10 @@ func goldenSource() domain.LibrarySource {
 
 func goldenTime() time.Time { return time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC) }
 
-func (goldenLibrary) Movies(context.Context, int, int) (library.Page, error) {
+func (goldenLibrary) BrowseMovies(context.Context, library.BrowseFilter) (library.Page, error) {
 	source := goldenSource()
 	cover, poster := "/api/library/artwork/aa.jpg", "/api/library/artwork/bb.jpg"
-	return library.Page{Source: &source, Total: 2, Page: 1, HasMore: false, Movies: []library.Movie{
+	return library.Page{Source: &source, Total: 2, Page: 1, Limit: 20, Movies: []library.Movie{
 		{ID: 7, Code: "ABP-123", Title: "Localized title", Cover: &cover, Poster: &poster, Fanart: "/api/library/artwork/cc.jpg",
 			ReleaseDate: "2026-08-01", Duration: 120, Rating: 4.5,
 			Director: &library.Entity{ID: "director-1", Name: "Director"}, Maker: &library.Entity{ID: "maker-1", Name: "Maker"},
@@ -205,7 +210,7 @@ type goldenPan struct {
 
 func (goldenPan) Account(context.Context) (drive.AccountStatus, error) {
 	directory := goldenSource().Directory
-	return drive.AccountStatus{Connected: true, Directory: &directory, Account: &pan.Account{
+	return drive.AccountStatus{Connected: true, Directories: []domain.LibraryDirectory{directory}, Account: &pan.Account{
 		ID: "100", Name: "fixture", Avatar: "https://avatar.example/100.png", Level: "vip",
 		Space: pan.AccountSpace{Total: pan.SpaceAmount{Bytes: 1 << 40, Formatted: "1TB"}, Used: pan.SpaceAmount{Bytes: 1 << 30, Formatted: "1GB"}, Remaining: pan.SpaceAmount{Bytes: (1 << 40) - (1 << 30), Formatted: "1023GB"}},
 	}}, nil
@@ -217,12 +222,17 @@ type goldenData struct {
 
 func (goldenData) Info(context.Context) (maintenance.Info, error) {
 	return maintenance.Info{DataDirectory: "/app/data", DatabaseSizeBytes: 4 << 20,
-		Cache: mediaimage.CacheStats{SizeBytes: 3 << 20, EntryCount: 12, UnusedSizeBytes: 1 << 20, UnusedEntryCount: 2}}, nil
+		Cache: mediaimage.CacheStats{SizeBytes: 3 << 20, EntryCount: 12, UnusedSizeBytes: 1 << 20, UnusedEntryCount: 2},
+		Storage: maintenance.StorageUsage{TotalSizeBytes: 8 << 20, FileCount: 42, ImageCount: 12, NFOCount: 3, SubtitleCount: 1, Categories: []maintenance.StorageCategory{
+			{Kind: maintenance.StorageDatabase, SizeBytes: 4 << 20, FileCount: 3},
+			{Kind: maintenance.StorageArtwork, SizeBytes: 3 << 20, FileCount: 12},
+			{Kind: maintenance.StorageLogs, SizeBytes: 1 << 20, FileCount: 2},
+		}}}, nil
 }
 
 func goldenRouter() http.Handler {
 	return NewRouter(Dependencies{
-		Access: NewAccessGateService("", ""),
+		Access: NewAccessGateService("", ""), ImageSigner: fixedImageSigner(),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Catalogue: goldenDiscover{}, Library: goldenLibrary{},
 		Tasks: goldenTasks{}, Offline: goldenOffline{}, Monitor: goldenSubscription{}, Drive: goldenPan{}, Maintenance: goldenData{},
 	})

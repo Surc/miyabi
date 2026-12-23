@@ -65,13 +65,13 @@ func TestLocalSubtitlesDoNotFallBackAcrossVersions(t *testing.T) {
 	first := "IPX-906 - 1080p [123456abcdef]"
 	second := "IPX-906 - 4k [abcdef123456]"
 	files := []string{filepath.Join("movies", first+".zh-CN.srt")}
-	if matches := findMatchingSubtitles(first, files, false); !reflect.DeepEqual(matches, files) {
+	if matches := findMatchingSubtitles(first, "", files); !reflect.DeepEqual(matches, files) {
 		t.Fatalf("matching version lost its subtitle: %v", matches)
 	}
-	if matches := findMatchingSubtitles(second, files, false); len(matches) != 0 {
+	if matches := findMatchingSubtitles(second, "", files); len(matches) != 0 {
 		t.Fatalf("subtitle attached to a different version: %v", matches)
 	}
-	if matches := findMatchingSubtitles(second, files, true); !reflect.DeepEqual(matches, files) {
+	if matches := findMatchingSubtitles(second, first, files); !reflect.DeepEqual(matches, files) {
 		t.Fatal("single-video fallback was lost")
 	}
 }
@@ -169,7 +169,7 @@ func TestLocalScannerBasicSTRMWithSidecars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query file: %v", err)
 	}
-	if f.AccountID != "local" || f.RootID != "local" {
+	if f.AccountID != "local" || f.RootID != tempDir {
 		t.Fatalf("unexpected file account/root: %s, %s", f.AccountID, f.RootID)
 	}
 	if f.MovieID == nil || *f.MovieID != film.ID {
@@ -351,9 +351,7 @@ func TestLocalScannerIdentifiesFromNFOWhenNamesLackCode(t *testing.T) {
 	if err := os.MkdirAll(movieDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(movieDir, "movie.mp4"), []byte("v"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeLocalVideo(t, movieDir, "movie.mp4", []byte("v"))
 	nfoBytes, err := nfo.Encode(nfo.Movie{Code: "ABP-777", Title: "NFO only title"})
 	if err != nil {
 		t.Fatal(err)

@@ -56,6 +56,21 @@ func TestFC2UsesDeclaredOriginalAndReadsSiblingProductDetails(t *testing.T) {
 	}
 }
 
+func TestFC2FetchNormalizesCode(t *testing.T) {
+	provider := NewFC2(nil)
+	defer provider.Close()
+	provider.fetch = testHTTPClient(&http.Client{Transport: providerTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/article/1234567/" {
+			t.Fatalf("unexpected path: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(fc2ProductPage))}, nil
+	})})
+	result, err := provider.Fetch(t.Context(), domain.MovieRef{Code: " fc2-ppv-1234567 "})
+	if err != nil || result.Detail.Code != "FC2-1234567" {
+		t.Fatalf("code = %q, %v", result.Detail.Code, err)
+	}
+}
+
 func TestFC2RejectsUnconfirmedProductsAndInvalidCodes(t *testing.T) {
 	for _, body := range []string{
 		strings.Replace(fc2ProductPage, "/article/1234567/", "/article/7654321/", 1),
@@ -116,12 +131,12 @@ func TestFC2UsesVerifiedArchiveWhenOfficialPageRequiresVerification(t *testing.T
 				}
 				return &http.Response{StatusCode: tc.officialStatus, Header: header, Body: io.NopCloser(strings.NewReader(tc.officialBody))}, nil
 			})
-			s.archive.http.Transport = fc2Transport(func(r *http.Request) (*http.Response, error) {
+			s.archive.fetch = testHTTPClient(&http.Client{Transport: fc2Transport(func(r *http.Request) (*http.Response, error) {
 				if r.URL.String() != ppvDataBankBase+"article/1234567/" || tc.archiveStatus == 0 {
 					t.Fatalf("unexpected archive request: %s", r.URL)
 				}
 				return &http.Response{StatusCode: tc.archiveStatus, Body: io.NopCloser(strings.NewReader(tc.archiveBody))}, nil
-			})
+			})})
 			m, err := s.Fetch(t.Context(), domain.MovieRef{Code: "FC2-PPV-1234567", Refresh: true})
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || m.Detail.Code != "" ||

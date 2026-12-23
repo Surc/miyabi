@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ppxb/miyabi/internal/atomicfile"
 )
 
 // OpenRoot confines target reads, writes and renames even if another process
@@ -118,7 +120,7 @@ func syncRootDirectory(root *os.Root, name string) error {
 		return err
 	}
 	defer f.Close()
-	return f.Sync()
+	return atomicfile.Sync(f)
 }
 func durableRootWrite(root *os.Root, name string, body []byte, mode fs.FileMode) error {
 	if err := checkRootPath(root, name, true); err != nil {
@@ -176,7 +178,7 @@ func durableRootWrite(root *os.Root, name string, body []byte, mode fs.FileMode)
 
 func syncRootState(root *os.Root, name string, exists bool) error {
 	if exists {
-		f, err := root.Open(name)
+		f, err := atomicfile.OpenForSync(root, name)
 		if err != nil {
 			return err
 		}

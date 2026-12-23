@@ -2,7 +2,6 @@ package scan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -14,22 +13,23 @@ import (
 	"github.com/ppxb/miyabi/internal/export"
 )
 
-func TestResumeDirectoriesRestartsOnCorruptCheckpoint(t *testing.T) {
+func TestDecodeCheckpointRestartsOnCorruptData(t *testing.T) {
 	valid := []Directory{{ID: "a", Path: "/a"}, {ID: "b", Path: "/b"}}
-	body, err := json.Marshal(valid)
+	body, err := encodeCheckpoint(valid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := resumeDirectories(t.Context(), string(body))
+	got := decodeCheckpoint(t.Context(), body)
 	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" {
 		t.Fatalf("resumed directories = %+v", got)
 	}
-	if got := resumeDirectories(t.Context(), ""); got != nil {
+	if got := decodeCheckpoint(t.Context(), nil); got != nil {
 		t.Fatalf("empty checkpoint = %+v, want nil", got)
 	}
-	// A truncated checkpoint must restart rather than resume a partial list.
-	for _, corrupt := range []string{"{not json", `[{"ID":"a","Path":"/a"},{"ID":`} {
-		if got := resumeDirectories(t.Context(), corrupt); got != nil {
+	// Truncated or non-gzip data must restart rather than resume a partial
+	// list that would skip directories.
+	for _, corrupt := range [][]byte{[]byte("{not gzip"), body[:len(body)/2]} {
+		if got := decodeCheckpoint(t.Context(), corrupt); got != nil {
 			t.Fatalf("corrupt checkpoint %q resumed %+v, want restart", corrupt, got)
 		}
 	}
@@ -60,7 +60,7 @@ func TestWalkSurfacesResumeCodeLookupErrors(t *testing.T) {
 func TestIdentifyMediaSurfacesSTRMReadErrors(t *testing.T) {
 	root := t.TempDir()
 	media := localMedia{path: filepath.Join(root, "ABP-001.strm"), name: "ABP-001.strm"}
-	if err := identifyMedia(&media, export.Config{}); !errors.Is(err, fs.ErrNotExist) {
+	if err := identifyMedia(root, &media, export.Config{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("identifyMedia error = %v, want missing file", err)
 	}
 }

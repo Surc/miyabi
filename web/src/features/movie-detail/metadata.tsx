@@ -1,3 +1,5 @@
+import { Link } from '@tanstack/react-router'
+import { useJavDBStatus } from '@/api/javdb'
 import { cn } from 'cn'
 import type { ReactNode } from 'react'
 
@@ -17,6 +19,8 @@ export type MovieMetadataValues = {
 }
 
 export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
+  const status = useJavDBStatus()
+  const canSearch = status.isSuccess && status.data.authenticated
   return (
     <dl className="space-y-3 text-sm">
       <EntityRow label="厂牌">
@@ -28,7 +32,7 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
       </EntityRow>
       <EntityRow label="系列">
         {movie.series ? (
-          <EntityLink kind="series" entity={movie.series} />
+          <EntityLink kind="series" searchable={canSearch} entity={movie.series} />
         ) : (
           <span className="text-muted-foreground">N/A</span>
         )}
@@ -45,7 +49,7 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
               )}
             >
               {index > 0 ? <span className="text-muted-foreground">/</span> : null}
-              <EntityLink kind="actor" entity={actor} />
+              <EntityLink kind="actor" searchable={canSearch} entity={actor} />
             </span>
           ))}
         </EntityRow>
@@ -75,6 +79,11 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
                 <Badge
                   key={`${tag.provider}:${tag.id || tag.name}:${index}`}
                   variant="outline"
+                  render={
+                    canSearch && tag.name.trim() ? (
+                      <Link to="/search" search={{ q: tag.name }} />
+                    ) : undefined
+                  }
                   className="h-auto max-w-full break-words whitespace-normal"
                 >
                   {tag.name}
@@ -88,7 +97,25 @@ export function MovieMetadata({ movie }: { movie: MovieMetadataValues }) {
   )
 }
 
-function EntityLink({ kind, entity }: { kind: EntityType; entity: MetadataEntity }) {
+function EntityLink({
+  kind,
+  entity,
+  searchable
+}: {
+  kind: EntityType
+  entity: MetadataEntity
+  searchable?: boolean
+}) {
+  if (searchable && entity.name.trim())
+    return (
+      <Link
+        to="/search"
+        search={{ q: entity.name }}
+        className="max-w-full wrap-break-word underline-offset-4 hover:underline focus-visible:underline"
+      >
+        {entity.name}
+      </Link>
+    )
   return entity.id && entity.provider === 'javdb' ? (
     <MetadataLink kind={kind} id={entity.id} name={entity.name} />
   ) : (

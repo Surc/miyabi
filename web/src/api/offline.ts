@@ -110,10 +110,15 @@ export function useAddOffline(movieID: string) {
   return useMutation({
     mutationFn: ({
       accountID,
+      directoryID,
       ...resource
-    }: ({ hash: string } | { ed2k: string; page: number }) & { accountID?: string }) =>
+    }: ({ hash: string } | { ed2k: string; page: number }) & {
+      accountID?: string
+      directoryID?: string
+    }) =>
       apiPost<OfflineSubmission>(`/api/discover/movies/${encodeURIComponent(movieID)}/offline`, {
         account_id: accountID,
+        directory_id: directoryID,
         ...resource
       }),
     onMutate: () => ({

@@ -16,12 +16,12 @@ func TestNewRegistersPikPakClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	d, err := New(t.Context(), store.Client)
+	d, err := New(t.Context(), store.Client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
-	if d.pikpak == nil {
+	if _, ok := d.providerClient(ProviderPikPak); !ok {
 		t.Fatal("pikpak client was not registered")
 	}
 }
@@ -41,18 +41,18 @@ func TestFilesForRoutesToAccountProvider(t *testing.T) {
 		},
 	}
 	clientGuangya := &stubClient{
-		list: func(context.Context, string, string, int, int) (pan.FilePage, error) {
+		list: func(_ context.Context, _, _ string, offset, _ int) (pan.FilePage, error) {
+			if offset != 0 {
+				t.Errorf("first page offset = %d", offset)
+			}
 			used = ProviderGuangya
 			return pan.FilePage{}, nil
 		},
 	}
-	d, err := newDrive(t.Context(), store.Client, map[string]Client{
-		Provider115:     client115,
-		ProviderGuangya: clientGuangya,
-	}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newDrive(store.Client, map[string]*storageProvider{
+		Provider115:     {client: client115},
+		ProviderGuangya: {client: clientGuangya},
+	})
 	if _, err := store.Client.PanAccount.Create().
 		SetAccountID("gy-account").
 		SetProvider(ProviderGuangya).
@@ -64,7 +64,7 @@ func TestFilesForRoutesToAccountProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := d.FilesFor(t.Context(), "gy-account", "dir", 1); err != nil {
+	if _, err := d.FilesFor(t.Context(), "gy-account", "dir", 0); err != nil {
 		t.Fatal(err)
 	}
 	if used != ProviderGuangya {
@@ -89,13 +89,10 @@ func TestOpenMediaForRoutesToAccountProvider(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
 		}
 	}
-	d, err := newDrive(t.Context(), store.Client, map[string]Client{
-		Provider115:     &stubClient{openMedia: media(Provider115)},
-		ProviderGuangya: &stubClient{openMedia: media(ProviderGuangya)},
-	}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newDrive(store.Client, map[string]*storageProvider{
+		Provider115:     {client: &stubClient{openMedia: media(Provider115)}},
+		ProviderGuangya: {client: &stubClient{openMedia: media(ProviderGuangya)}},
+	})
 	if _, err := store.Client.PanAccount.Create().
 		SetAccountID("gy-account").
 		SetProvider(ProviderGuangya).
@@ -134,21 +131,24 @@ func TestOfflineTasksDirectoryHandling(t *testing.T) {
 
 			client := &stubClient{
 				offlineTasks: func(context.Context, string, int) (pan.OfflinePage, error) {
-					return pan.OfflinePage{PageCount: 1, Tasks: []pan.OfflineTask{{
+					return pan.OfflinePage{PageCount: 1, OmitsTargetDirectory: test.provider == ProviderGuangya, Tasks: []pan.OfflineTask{{
 						Hash: "hash", Status: pan.OfflineStatusRunning, DirectoryID: test.remoteDir,
 					}}}, nil
 				},
 			}
-			d, err := newDrive(t.Context(), store.Client, map[string]Client{test.provider: client}, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			d := newDrive(store.Client, map[string]*storageProvider{test.provider: {client: client}})
 			accountID := "account-" + test.provider
 			directoryID := "dir-" + test.provider
 			if _, err := store.Client.PanAccount.Create().
 				SetAccountID(accountID).
 				SetProvider(test.provider).
 				SetAccessToken("token").
+				Save(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Client.PanMount.Create().
+				SetAccountID(accountID).
+				SetProvider(test.provider).
 				SetDirectoryID(directoryID).
 				SetDirectoryName("Media").
 				SetDirectoryPath("/Media").

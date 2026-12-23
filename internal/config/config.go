@@ -49,7 +49,7 @@ func Load() (Config, error) {
 		if _, p, err := net.SplitHostPort(listen); err == nil && p != "" {
 			port = p
 		}
-		publicURL = fmt.Sprintf("http://%s:%s", netx.OutboundIP(), port)
+		publicURL = "http://" + net.JoinHostPort(netx.OutboundIP(), port)
 	}
 	embyServerURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MIYABI_EMBY_SERVER_URL")), "/")
 	embyAPIKey := strings.TrimSpace(os.Getenv("MIYABI_EMBY_API_KEY"))

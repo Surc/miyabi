@@ -66,6 +66,9 @@ func migrateLegacyAccount(ctx context.Context, db *ent.Client, client Client) er
 				return err
 			}
 			if mount.ID != "" {
+				if err := tx.PanMount.Create().SetAccountID(mount.AccountID).SetProvider(Provider115).SetDirectoryID(mount.ID).SetDirectoryName(mount.Name).SetDirectoryPath(mount.Path).Exec(ctx); err != nil {
+					return err
+				}
 				if err := migrateLegacySource(ctx, tx, mount); err != nil {
 					return err
 				}

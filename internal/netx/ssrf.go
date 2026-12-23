@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -109,6 +110,11 @@ func validateSafeURLShape(rawURL string) (*url.URL, error) {
 	return parsed, nil
 }
 
+// lookupIP is a package hook so tests can stub DNS without network access.
+var lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
 // ValidateSafeURL checks that the URL scheme is http/https and does not resolve to private/loopback IPs.
 func ValidateSafeURL(ctx context.Context, rawURL string) (*url.URL, error) {
 	parsed, err := validateSafeURLShape(rawURL)
@@ -136,6 +142,29 @@ type proxyDecision struct {
 }
 
 type proxyDecisionKey struct{}
+
+type trustedTargetKey struct{}
+
+type safeConfig struct {
+	trustedTargets bool
+}
+
+// SafeOption configures a safe download client.
+type SafeOption func(*safeConfig)
+
+// TrustedTargets marks URLs sent through this client as selected by the server,
+// such as URLs decoded from a verified backend signature. When proxied, these
+// requests skip local DNS resolution; direct dials still resolve and check every
+// IP, and URL literals are still shape-checked through the proxy. Never use it
+// for client-controlled URLs.
+func TrustedTargets() SafeOption {
+	return func(config *safeConfig) { config.trustedTargets = true }
+}
+
+func trustedTargetFor(req *http.Request) bool {
+	trusted, _ := req.Context().Value(trustedTargetKey{}).(bool)
+	return trusted
+}
 
 // SafeTransport resolves the active proxy once per request. The proxy callback
 // and the dial-time SSRF check read that same decision, so a concurrent proxy
@@ -179,6 +208,12 @@ func NewSafeTransport(proxyManager *ProxyManager) *SafeTransport {
 			proxyURL := proxyDecisionFor(req)
 			if proxyURL == nil {
 				return nil, nil
+			}
+			if trustedTargetFor(req) {
+				if _, err := validateSafeURLShape(req.URL.String()); err != nil {
+					return nil, err
+				}
+				return proxyURL, nil
 			}
 			if _, err := ValidateSafeURL(req.Context(), req.URL.String()); err != nil {
 				if req.Response != nil {
@@ -243,15 +278,65 @@ func dialSafe(ctx context.Context, network, addr string, dial func(context.Conte
 	return nil, firstErr
 }
 
+// validatesTarget marks transports that perform SSRF validation themselves, so
+// SafeDownload can avoid resolving DNS a second time.
+func (*SafeTransport) validatesTarget() {}
+
+type safePolicyTransport struct {
+	base *SafeTransport
+}
+
+func (transport *safePolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := context.WithValue(req.Context(), trustedTargetKey{}, true)
+	return transport.base.RoundTrip(req.WithContext(ctx))
+}
+
+func (*safePolicyTransport) validatesTarget() {}
+
+func (transport *safePolicyTransport) CloseIdleConnections() {
+	transport.base.CloseIdleConnections()
+}
+
+var (
+	directSafeTransportOnce sync.Once
+	directSafeTransport     *SafeTransport
+)
+
+func sharedSafeTransport(proxyManager *ProxyManager) *SafeTransport {
+	if proxyManager == nil {
+		directSafeTransportOnce.Do(func() {
+			directSafeTransport = NewSafeTransport(nil)
+		})
+		return directSafeTransport
+	}
+	proxyManager.safeTransportOnce.Do(func() {
+		proxyManager.safeTransport = NewSafeTransport(proxyManager)
+	})
+	return proxyManager.safeTransport
+}
+
 // NewSafeDownloadClient applies SSRF protection, redirect checks and a timeout.
 // SafeDownload enforces the response body size limit.
-// Callers provide a positive timeout.
-func NewSafeDownloadClient(proxyManager *ProxyManager, timeout time.Duration) *http.Client {
-	transport := NewSafeTransport(proxyManager)
+// Callers provide a positive timeout. Clients built for the same proxy manager
+// share one transport, so same-host requests reuse connections.
+// TrustedTargets marks server-selected URLs that skip local DNS validation when
+// routed through a proxy; ordinary URLs keep full local validation.
+func NewSafeDownloadClient(proxyManager *ProxyManager, timeout time.Duration, options ...SafeOption) *http.Client {
+	transport := sharedSafeTransport(proxyManager)
+	var config safeConfig
+	for _, option := range options {
+		if option != nil {
+			option(&config)
+		}
+	}
+	var roundTripper http.RoundTripper = transport
+	if config.trustedTargets {
+		roundTripper = &safePolicyTransport{base: transport}
+	}
 
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: roundTripper,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= MaxRedirects {
 				return fmt.Errorf("stopped after %d redirects", MaxRedirects)
@@ -269,9 +354,12 @@ func NewSafeDownloadClient(proxyManager *ProxyManager, timeout time.Duration) *h
 // SafeDownload verifies the URL and enforces the 5MB response body limit.
 // Use NewSafeDownloadClient for dial-time and redirect protection.
 func SafeDownload(ctx context.Context, client *http.Client, targetURL string) ([]byte, error) {
-	// Keep the full check: SafeDownload cannot tell whether client routes through
-	// a proxy, and proxied transports skip dial-time SSRF checks.
-	if _, err := ValidateSafeURL(ctx, targetURL); err != nil {
+	if _, ok := client.Transport.(interface{ validatesTarget() }); ok {
+		// Safe transports resolve DNS once at the transport boundary.
+		if _, err := validateSafeURLShape(targetURL); err != nil {
+			return nil, fmt.Errorf("safe url check failed: %w", err)
+		}
+	} else if _, err := ValidateSafeURL(ctx, targetURL); err != nil {
 		return nil, fmt.Errorf("safe url check failed: %w", err)
 	}
 

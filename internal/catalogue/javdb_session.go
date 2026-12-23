@@ -44,7 +44,7 @@ func (service *Service) SearchWithJavDBSession(ctx context.Context, query string
 	return projectSearchMovies(ctx, movies), nil
 }
 
-func (service *Service) LoginJavDB(ctx context.Context, username, password string) error {
+func (service *Service) LoginJavDBSession(ctx context.Context, username, password string) error {
 	client, ok := service.javdb.(*javdb.Client)
 	if !ok || service.javdbSessionPath == "" {
 		return domain.E(domain.KindUpstream, "JavDB 登录不可用", nil)

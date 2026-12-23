@@ -24,6 +24,7 @@ export type WatchHistoryItem = {
   rating?: number
   actors?: LibraryEntity[]
   source?: string
+  file_sources?: string[]
   has_subtitle?: boolean
   watched_at: string
   position: number
@@ -34,7 +35,7 @@ export type WatchHistoryPage = {
   items: WatchHistoryItem[]
   total: number
   page: number
-  has_more: boolean
+  limit: number
 }
 
 export { historyKeys }

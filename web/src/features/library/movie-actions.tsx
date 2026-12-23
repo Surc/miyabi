@@ -6,13 +6,17 @@ import {
   RefreshCwIcon,
   SearchIcon
 } from 'lucide-react'
-import { useContext, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
 import { describeApiError, imageURL, isJavDBLoginRequired } from '@/api/client'
 import { useSearchMovies, type DiscoverMovie } from '@/api/discover'
 import { useRescrapeLibraryMovie, type LibraryMovie } from '@/api/library'
-import { fetchMpvLink } from '@/api/play'
+import {
+  externalPlayerName,
+  externalPlayerPlayLabel,
+  resolveExternalPlayerURL
+} from '@/lib/external-player'
 import { InlineError } from '@/components/error-state'
 import { JavDBSessionSearch } from '@/components/javdb-session-search'
 import { Button } from '@/components/ui/button'
@@ -32,10 +36,14 @@ import { notifyTaskError, useNotifyScanTask } from '@/features/tasks/task-toast'
 
 export function LibraryMovieActions({
   movie,
-  disabled = false
+  disabled = false,
+  menuOpen,
+  onIdle
 }: {
   movie: Pick<LibraryMovie, 'id' | 'code'>
   disabled?: boolean
+  menuOpen?: boolean
+  onIdle?: () => void
 }) {
   const [action, setAction] = useState<'code' | 'javdb' | null>(null)
   const [code, setCode] = useState(movie.code)
@@ -59,18 +67,21 @@ export function LibraryMovieActions({
 
   const [managingSubtitles, setManagingSubtitles] = useState(false)
   const openMovie = useContext(MovieDetailDialogContext)
-  const [launchingMpv, setLaunchingMpv] = useState(false)
+  const [launchingExternal, setLaunchingExternal] = useState(false)
 
-  async function playWithMpv() {
-    if (launchingMpv) return
-    setLaunchingMpv(true)
+  useEffect(() => {
+    if (!menuOpen && !managingSubtitles && !action && !launchingExternal && !busy) onIdle?.()
+  }, [menuOpen, managingSubtitles, action, launchingExternal, busy, onIdle])
+  async function playWithExternal() {
+    if (launchingExternal) return
+    setLaunchingExternal(true)
     try {
-      const { url } = await fetchMpvLink(movie.id)
+      const { url } = await resolveExternalPlayerURL(movie.id, movie.code)
       window.location.href = url
     } catch (error) {
-      toast.error('无法唤起 MPV', { description: describeApiError(error) })
+      toast.error(`无法唤起 ${externalPlayerName()}`, { description: describeApiError(error) })
     } finally {
-      setLaunchingMpv(false)
+      setLaunchingExternal(false)
     }
   }
 
@@ -121,16 +132,18 @@ export function LibraryMovieActions({
           <CaptionsIcon />
           字幕下载
         </ContextMenuItem>
-        <ContextMenuItem disabled={launchingMpv} onClick={() => void playWithMpv()}>
+        <ContextMenuItem disabled={launchingExternal} onClick={() => void playWithExternal()}>
           <PlayIcon />
-          使用 MPV 播放
+          {externalPlayerPlayLabel()}
         </ContextMenuItem>
-        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id })}>
+        <ContextMenuItem onClick={() => openMovie?.({ libraryId: movie.id, code: movie.code })}>
           <InfoIcon />
           查看详情
         </ContextMenuItem>
       </ContextMenuContent>
-      <SubtitleDialog movie={movie} open={managingSubtitles} onOpenChange={setManagingSubtitles} />
+      {managingSubtitles && (
+        <SubtitleDialog movie={movie} onClosed={() => setManagingSubtitles(false)} />
+      )}
       <Dialog
         open={action !== null}
         onOpenChange={open => {

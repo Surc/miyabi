@@ -65,7 +65,7 @@ func TestAVSubtitlesDetailFailuresAreReportedWithoutHidingResults(t *testing.T) 
 		t.Fatalf("partial results=%+v error=%v", candidates, err)
 	}
 	finder := NewFinder(nil, WithProviders(provider))
-	if candidates := finder.Search(t.Context(), "ABP-123", false); len(candidates) != 1 {
+	if candidates, _ := finder.Search(t.Context(), "ABP-123", false); len(candidates) != 1 {
 		t.Fatalf("failed detail hid usable results: %+v", candidates)
 	}
 }

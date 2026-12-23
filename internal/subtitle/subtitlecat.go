@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -56,30 +58,48 @@ func (p *SubtitleCatProvider) Search(ctx context.Context, code string) ([]Candid
 		entries = entries[:5]
 	}
 
-	var candidates []Candidate
-	var errs []error
-	for _, entry := range entries {
-		select {
-		case <-ctx.Done():
-			return candidates, errors.Join(append(errs, ctx.Err())...)
-		default:
-		}
-
-		detailResp, err := p.client.R().SetContext(ctx).Get(entry.DetailURL)
+	// The detail pages are independent, so fetch them together: the worst case
+	// becomes one request timeout instead of one per entry.
+	results := make([][]Candidate, len(entries))
+	detailErrs := make([]error, len(entries))
+	var wg sync.WaitGroup
+	for i, entry := range entries {
+		wg.Go(func() {
+			detailResp, err := p.client.R().SetContext(ctx).Get(entry.DetailURL)
+			if err != nil {
+				detailErrs[i] = fmt.Errorf("subtitlecat detail request %s: %w", entry.DetailURL, err)
+				return
+			}
+			if detailResp.StatusCode() != 200 {
+				detailErrs[i] = fmt.Errorf("subtitlecat detail %s status %d", entry.DetailURL, detailResp.StatusCode())
+				return
+			}
+			results[i] = parseSubtitleCatDetail(detailResp.Body(), entry.Name, p.origin)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var failed []error
+	for _, err := range detailErrs {
 		if err != nil {
-			errs = append(errs, fmt.Errorf("subtitlecat detail request: %w", err))
-			continue
+			failed = append(failed, err)
 		}
-		if detailResp.StatusCode() != 200 {
-			errs = append(errs, fmt.Errorf("subtitlecat detail status %d", detailResp.StatusCode()))
-			continue
-		}
-
-		items := parseSubtitleCatDetail(detailResp.Body(), entry.Name, p.origin)
-		candidates = append(candidates, items...)
+	}
+	if len(failed) == len(entries) {
+		return nil, fmt.Errorf("subtitlecat detail pages failed: %w", errors.Join(failed...))
+	}
+	if len(failed) > 0 {
+		slog.WarnContext(ctx, "subtitlecat detail pages partially failed",
+			"failed", len(failed), "total", len(entries), "error", errors.Join(failed...))
 	}
 
-	return candidates, errors.Join(errs...)
+	var candidates []Candidate
+	for _, items := range results {
+		candidates = append(candidates, items...)
+	}
+	return candidates, nil
 }
 
 func parseSubtitleCatSearch(body []byte, origin string) []catSearchEntry {

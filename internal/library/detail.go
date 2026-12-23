@@ -20,25 +20,22 @@ type MovieDetail struct {
 	ScrapeStatus movie.ScrapeStatus `json:"scrape_status"`
 	Source       string             `json:"source,omitempty"`
 	Videos       []MovieVideo       `json:"videos,omitempty"`
+	FileSources  []string           `json:"file_sources,omitempty"`
 }
 
 // Movie reads saved metadata within the same scope as the library list. Opening
 // a detail never resolves a catalogue identity or starts a scraping task.
 func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
-	mounts, err := s.mountList(ctx)
+	sources, err := s.enabledSources(ctx)
 	if err != nil {
 		return MovieDetail{}, err
 	}
-	sources, err := s.mergeSources(ctx, mounts)
-	if err != nil {
-		return MovieDetail{}, err
-	}
-	scope := fileScope(sources)
+	scope := sources.fileScope("")
 	record, err := s.detailRecordInScope(ctx, id, scope)
 	if err != nil {
 		return MovieDetail{}, err
 	}
-	videos, err := movieVideos(ctx, record, scope, mounts)
+	videos, err := movieVideos(ctx, record, scope, sources.all)
 	if err != nil {
 		return MovieDetail{}, err
 	}
@@ -104,12 +101,13 @@ func (s *Service) Movie(ctx context.Context, id int) (MovieDetail, error) {
 	// Derive the display flags from indexed files and subtitles so they survive
 	// metadata rescrapes and match the library lists. The sources loaded for the
 	// scope check are reused here instead of querying mounts a second time.
-	providers, mounted := sourceBadgeMaps(sources)
-	flags, err := movieflags.Load(ctx, s.database, []int{record.ID}, providers, mounted)
+	providers, mounted := sourceBadgeMaps(sources.all)
+	flags, err := movieflags.Load(ctx, s.database, []int{record.ID}, providers, mounted, scope)
 	if err != nil {
 		return MovieDetail{}, err
 	}
 	detail.Source = flags.Source[record.ID]
+	detail.FileSources = flags.Sources[record.ID]
 	detail.HasSubtitle = flags.HasSubtitle[record.ID]
 	detail.HasUncensored = flags.HasUncensored[record.ID]
 	detail.HasCracked = flags.HasCracked[record.ID]

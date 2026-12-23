@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -44,7 +45,7 @@ func TestMDCzConfigurationCapabilityIsOptionalAuthenticatedAndNotCached(t *testi
 	}
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest("PUT", path, strings.NewReader(`{"configuration_version":1,"configuration_id":"old","values":{"llm_key":"`+strings.Repeat("a", 129<<10)+`"}}`)))
-	if w.Code != 400 || stub.calls != 1 {
+	if w.Code != http.StatusRequestEntityTooLarge || stub.calls != 1 {
 		t.Fatalf("oversized configuration reached service: %d", w.Code)
 	}
 }

@@ -6,29 +6,43 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ppxb/miyabi/internal/domain"
 )
 
-// Search searches JavDB's movie catalogue.
+// Search searches JavDB's movie catalogue. JavDB only serves search to
+// signed-in accounts, so an unconfigured or expired account reports a login
+// error instead of a generic upstream failure.
 func (c *Client) Search(ctx context.Context, keyword string, options domain.SearchOptions) ([]domain.Movie, error) {
-	return searchMovies(ctx, keyword, options, c.getJSON)
-}
-
-func (c *Client) SearchWithSession(ctx context.Context, keyword string, options domain.SearchOptions) ([]domain.Movie, error) {
-	return searchMovies(ctx, keyword, options, c.getSessionJSON)
-}
-
-func searchMovies(ctx context.Context, keyword string, options domain.SearchOptions,
-	getJSON func(context.Context, string, url.Values, any) error,
-) ([]domain.Movie, error) {
 	params, err := buildSearchParams(keyword, options)
 	if err != nil {
 		return nil, err
 	}
-
+	// getJSONWithAuth keeps anonymous callers working by skipping the token;
+	// search itself must require a signed-in account.
+	if err := c.EnsureLogin(ctx); err != nil {
+		return nil, err
+	}
+	// Regular search finds FC2 codes but returns no movies for single characters.
+	path := "/api/v2/search"
+	if utf8.RuneCountInString(params.Get("q")) == 1 {
+		path = "/api/v1/advanced_search"
+	}
 	var data wireMoviesData
-	if err := getJSON(ctx, "/api/v2/search", params, &data); err != nil {
+	if err := c.getJSONWithAuth(ctx, path, params, &data); err != nil {
+		return nil, err
+	}
+	return moviesFromWire(ctx, data.Movies)
+}
+
+func (c *Client) SearchWithSession(ctx context.Context, keyword string, options domain.SearchOptions) ([]domain.Movie, error) {
+	params, err := buildSearchParams(keyword, options)
+	if err != nil {
+		return nil, err
+	}
+	var data wireMoviesData
+	if err = c.getSessionJSON(ctx, "/api/v2/search", params, &data); err != nil {
 		return nil, err
 	}
 	return moviesFromWire(ctx, data.Movies)
@@ -46,28 +60,9 @@ func buildSearchParams(keyword string, options domain.SearchOptions) (url.Values
 	params := url.Values{
 		"q":    {keyword},
 		"page": {strconv.Itoa(options.Page)},
-		"type": {"movie"},
 	}
 	if options.Limit > 0 {
 		params.Set("limit", strconv.Itoa(options.Limit))
-	}
-	if options.Sort != "" {
-		params.Set("movie_sort_by", options.Sort)
-	}
-	if options.FilterBy != "" {
-		params.Set("movie_filter_by", options.FilterBy)
-	}
-
-	zone := options.Zone
-	if zone == "" {
-		zone = domain.ZoneAll
-	}
-	if zone != domain.ZoneAll {
-		code, ok := zoneCodes[zone]
-		if !ok {
-			return nil, errors.New("JavDB zone must be censored, uncensored, western, fc2, anime, or all")
-		}
-		params.Set("movie_type", strconv.Itoa(code))
 	}
 	return params, nil
 }

@@ -15,6 +15,7 @@ import (
 )
 
 var testSource = domain.LibrarySource{
+	Provider:  Provider115,
 	AccountID: "100",
 	Directory: domain.LibraryDirectory{ID: "10", Name: "Movies", Path: "/Movies"},
 }
@@ -160,7 +161,7 @@ func testTokens(prefix string) pan.Tokens {
 	return pan.Tokens{AccessToken: prefix + "-access", RefreshToken: prefix + "-refresh", ExpiresAt: time.Now().Add(time.Hour)}
 }
 
-func newTestDrive(t testing.TB, client *stubClient) *Drive {
+func newTestDrive(t testing.TB, client Client) *Drive {
 	t.Helper()
 	store, err := database.Open(t.Context(), t.TempDir())
 	if err != nil {
@@ -179,11 +180,11 @@ func newTestDrive(t testing.TB, client *stubClient) *Drive {
 // stub's Account answer decides which account is stored.
 func loginTestAccount(t testing.TB, d *Drive) {
 	t.Helper()
-	login, err := d.BeginLogin(t.Context())
+	login, err := d.BeginLogin(t.Context(), Provider115)
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, err := d.LoginStatus(t.Context(), login.ID)
+	status, err := d.LoginStatus(t.Context(), Provider115, login.ID)
 	if err != nil || status.State != pan.LoginAuthorized {
 		t.Fatalf("fixture login = %+v, %v", status, err)
 	}

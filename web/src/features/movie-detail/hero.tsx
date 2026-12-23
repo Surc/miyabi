@@ -1,17 +1,46 @@
-import { CalendarIcon, ClockIcon, StarIcon, type LucideIcon } from 'lucide-react'
+import { useMovieState } from '@/api/movie-states'
+import { Button } from '@/components/ui/button'
+import { preloadLibraryPlayer, usePlayMovie } from '@/features/library/player-dialog-lazy'
+import { SCRAPE_STATUS_LABELS } from '@/lib/library'
+import { CalendarIcon, PlayIcon, ClockIcon, StarIcon, type LucideIcon } from 'lucide-react'
 import type { ReactNode } from 'react'
 
 import type { DiscoverMovie, DiscoverMovieDetail } from '@/api/discover'
 import type { LibraryMovieDetail } from '@/api/library'
 import {
   MovieResourceBadges,
-  MovieStateBadge,
+  MovieAdmissionBadge,
   MovieSubtitleBadge
 } from '@/components/movie/movie-badges'
 import { MovieCover } from '@/components/movie/movie-cover'
 import { Badge } from '@/components/ui/badge'
 import { MovieMetadata } from './metadata'
 import { movieDisplayTitle } from '@/components/movie/display-title'
+
+function PlayMovieButton({ libraryId }: { libraryId: number }) {
+  const playMovie = usePlayMovie()
+  return (
+    <Button
+      size="sm"
+      onFocus={preloadLibraryPlayer}
+      onMouseEnter={preloadLibraryPlayer}
+      onClick={() => playMovie(libraryId)}
+    >
+      <PlayIcon />
+      播放
+    </Button>
+  )
+}
+
+function DiscoverMovieActions({ movie }: { movie: DiscoverMovieDetail }) {
+  const { state, library_id } = useMovieState(movie)
+  return (
+    <>
+      <MovieAdmissionBadge state={state} />
+      {state === 'in_library' && library_id ? <PlayMovieButton libraryId={library_id} /> : null}
+    </>
+  )
+}
 
 export function MovieHero({
   movie,
@@ -31,7 +60,7 @@ export function MovieHero({
   return (
     <section className="grid items-start gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:gap-8">
       <div className="aspect-3/2 overflow-hidden rounded-2xl bg-muted ring-1 ring-foreground/10">
-        <MovieCover source={movie.cover} loading="eager" width={960} />
+        <MovieCover source={movie.cover} loading="eager" width={960} blurredBackground />
       </div>
 
       <div className="min-w-0 space-y-5 py-1">
@@ -46,12 +75,13 @@ export function MovieHero({
             ) : null}
             {libraryStatus ? (
               <Badge variant={libraryStatus === 'done' ? 'library' : 'secondary'}>
-                {{ done: '已入库', pending: '待刮削', failed: '刮削失败' }[libraryStatus]}
+                {SCRAPE_STATUS_LABELS[libraryStatus]}
               </Badge>
-            ) : (
-              <MovieStateBadge movie={movie} hideViewed />
+            ) : 'library_id' in movie ? null : (
+              <DiscoverMovieActions movie={movie} />
             )}
             {libraryStatus ? <MovieSubtitleBadge movie={movie} label="含字幕" /> : null}
+            {'library_id' in movie && <PlayMovieButton libraryId={movie.library_id} />}
             {extraBadges}
           </div>
           <h1 className="text-xl leading-snug font-bold tracking-normal sm:text-2xl">

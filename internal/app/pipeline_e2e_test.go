@@ -184,7 +184,8 @@ func (drive *fakeDrive) List(_ context.Context, _ string, directoryID string, of
 	if offset > len(entries) {
 		offset = len(entries)
 	}
-	return pan.FilePage{Files: entries[offset:end], Path: path, Total: len(entries), HasMore: end < len(entries)}, nil
+	hasMore := end < len(entries)
+	return pan.FilePage{Files: entries[offset:end], Path: path, Total: len(entries), HasMore: &hasMore}, nil
 }
 
 func (drive *fakeDrive) Info(_ context.Context, _ string, id string) (pan.FileInfo, error) {
@@ -471,8 +472,8 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local strm file not found: %v", err)
 	}
-	if !strings.Contains(string(strmBytes), "/api/strm/play/101") {
-		t.Fatalf("strm content unexpected: %s", string(strmBytes))
+	if export.ParseSTRMFileID(string(strmBytes)) != domain.FileReference(fixture.source.AccountID, video.ID) {
+		t.Fatal("exported STRM did not identify the source account and video")
 	}
 
 	nfoBytes, err := os.ReadFile(filepath.Join(embyMovieDir, "ABP-123.nfo"))
@@ -620,7 +621,7 @@ func TestPipelineMarksMovieFailedWhenCatalogueLacksIt(t *testing.T) {
 		t.Fatalf("executed %v", executed)
 	}
 	scrapes := fixture.tasksOfType(t, "scrape")
-	if len(scrapes) != 1 || scrapes[0].Status != task.StatusFailed || !strings.Contains(domain.ValueOrZero(scrapes[0].Error), "ZZZ-999") {
+	if len(scrapes) != 1 || scrapes[0].Status != task.StatusFailed || domain.ValueOrZero(scrapes[0].Error) != "内部服务错误" {
 		t.Fatalf("scrape task = %+v", scrapes)
 	}
 	record, err := fixture.store.Client.Movie.Query().Where(movie.CodeEQ("ZZZ-999")).Only(ctx)
@@ -711,7 +712,7 @@ type fixtureMetadata struct {
 }
 
 func (f fixtureMetadata) Resolve(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	id := ref.JavDBID
+	id := ref.JavdbID
 	if id == "" && f.resolve != nil {
 		id = f.resolve(ref.Code)
 	}

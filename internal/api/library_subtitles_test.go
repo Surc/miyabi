@@ -54,7 +54,7 @@ func TestLibrarySubtitleEndpointsManageOnlyTheSelectedVideo(t *testing.T) {
 	}
 	addVideo := func(name, id, account string) int {
 		return store.Client.File.Create().SetFileID(id).SetName(name).SetPath(name).SetSize(1024).
-			SetAccountID(account).SetMovieID(film.ID).SaveX(ctx).ID
+			SetAccountID(account).SetRootID(root).SetMovieID(film.ID).SaveX(ctx).ID
 	}
 	first := addVideo("ABP-123.mp4", "first", domain.LocalAccountID)
 	second := addVideo("ABP-123.4k.mp4", "second", domain.LocalAccountID)

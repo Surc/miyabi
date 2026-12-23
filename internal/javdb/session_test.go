@@ -1,7 +1,6 @@
 package javdb
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/url"
@@ -10,7 +9,7 @@ import (
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
-	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
 	"golang.org/x/time/rate"
 )
 
@@ -22,11 +21,11 @@ func (sessionTestClient) CloseIdleConnections()                              {}
 func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 	const token = "test.app.token"
 	ctx := t.Context()
-	client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
-	route := &transport{host: apiBaseURL}
+	client := &Client{gate: netx.NewRequestGate(rate.NewLimiter(rate.Inf, 1))}
+	route := &transport{host: apiBaseURL, device: DeviceCredentials{DeviceID: "test", DeviceSecret: "secret"}}
 	client.transport = route
 	var authorizations []string
-	route.client = sessionTestClient(func(request *http.Request) (*http.Response, error) {
+	route.client = netx.NewFingerprintWithHTTP(sessionTestClient(func(request *http.Request) (*http.Response, error) {
 		var body string
 		switch request.URL.Path {
 		case "/api/v1/sessions":
@@ -35,7 +34,7 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 			}
 			if request.Method != http.MethodPost || request.Form.Get("username") != "test@example.invalid" ||
 				request.Form.Get("password") != "test + password" || request.Header.Get("authorization") != "" ||
-				request.Header.Get("jdsignature") == "" {
+				request.Header.Get("X-JD-Sign") == "" || request.Header.Get("X-JD-Device") != "test" {
 				t.Fatal("login request did not use the signed form protocol")
 			}
 			body = `{"success":1,"data":{"token":"` + token + `"}}`
@@ -46,7 +45,7 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 			t.Fatalf("unexpected path %s", request.URL.Path)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})
+	}), netx.Config{})
 
 	session, err := route.login(ctx, "test@example.invalid", "test + password")
 	if err != nil || session != token {
@@ -61,11 +60,7 @@ func TestSavedSessionIsUsedOnlyByExplicitRequests(t *testing.T) {
 		t.Fatalf("anonymous resolution = %q, %v", id, err)
 	}
 	if err := client.sendSessionRequest(ctx, func(token string) error {
-		_, err := searchMovies(ctx, "ABP-123", domain.SearchOptions{},
-			func(ctx context.Context, path string, params url.Values, dest any) error {
-				return route.getJSONWithToken(ctx, path, params, dest, token)
-			})
-		return err
+		return route.getJSON(withAuthToken(ctx, token), "/api/v2/search", url.Values{"q": {"ABP-123"}}, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,18 +82,18 @@ func TestSessionRejectionStopsFurtherAuthenticatedRequests(t *testing.T) {
 		{"expired", 401, "unauthorized", ErrLoginRequired, SessionExpired},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
+			client := &Client{gate: netx.NewRequestGate(rate.NewLimiter(rate.Inf, 1))}
 			client.SetSessionToken("test.app.token", SessionSignedIn)
 			calls := 0
-			route := &transport{host: apiBaseURL, client: sessionTestClient(func(req *http.Request) (*http.Response, error) {
+			route := &transport{host: apiBaseURL, device: DeviceCredentials{DeviceID: "test", DeviceSecret: "secret"}, client: netx.NewFingerprintWithHTTP(sessionTestClient(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if req.Header.Get("authorization") != "Bearer test.app.token" {
 					t.Fatal("explicit request omitted the token")
 				}
 				return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.body))}, nil
-			})}
+			}), netx.Config{})}
 			check := func(token string) error {
-				return route.getJSONWithToken(t.Context(), "/api/v1/users", nil, nil, token)
+				return route.getJSON(withAuthToken(t.Context(), token), "/api/v1/users", nil, nil)
 			}
 			if err := client.sendSessionRequest(t.Context(), check); !errors.Is(err, test.err) {
 				t.Fatalf("unexpected rejection: %v", err)
@@ -112,7 +107,7 @@ func TestSessionRejectionStopsFurtherAuthenticatedRequests(t *testing.T) {
 }
 
 func TestSessionRetryAfterAlsoPausesAnonymousTraffic(t *testing.T) {
-	client := &Client{limiter: rate.NewLimiter(rate.Inf, 1)}
+	client := &Client{gate: netx.NewRequestGate(rate.NewLimiter(rate.Inf, 1))}
 	client.SetSessionToken("test.app.token", SessionSignedIn)
 	delay := 5 * time.Minute
 	err := client.sendSessionRequest(t.Context(), func(string) error {

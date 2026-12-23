@@ -32,7 +32,7 @@ func TestLibraryVersionsOptionalAuthenticatedAndBounded(t *testing.T) {
 		router.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(body)))
 		return w
 	}
-	old := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Library: &libraryPageStub{}})
+	old := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Library: &libraryRebuildStub{}})
 	if w := request(old, `{"ids":[1]}`); w.Code != 404 {
 		t.Fatalf("old interface changed: %d", w.Code)
 	}
@@ -48,7 +48,7 @@ func TestLibraryVersionsOptionalAuthenticatedAndBounded(t *testing.T) {
 	}
 	tooMany, _ := json.Marshal(map[string][]int{"ids": ids})
 	for _, body := range []string{`{}`, `{"ids":[]}`, `{"ids":[0]}`, `{"ids":[-1]}`, `{"ids":["1"]}`, string(tooMany), `{"ids":[1],"padding":"` + strings.Repeat("a", 8<<10) + `"}`} {
-		if w := request(router, body); w.Code != 400 || stub.calls != 0 {
+		if w := request(router, body); (w.Code != http.StatusBadRequest && w.Code != http.StatusRequestEntityTooLarge) || stub.calls != 0 {
 			t.Fatalf("invalid batch reached service: %d %s", w.Code, w.Body)
 		}
 	}

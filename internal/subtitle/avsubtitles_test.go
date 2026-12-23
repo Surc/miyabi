@@ -212,7 +212,7 @@ func TestAVSubtitlesFailurePreservesExistingSources(t *testing.T) {
 			source.origin = "http://93.184.216.34"
 		}
 	}
-	candidates := finder.Search(t.Context(), "ABP-123", false)
+	candidates, _ := finder.Search(t.Context(), "ABP-123", false)
 	if avsubRequests.Load() != 1 || len(candidates) != 2 || candidates[0].Provider != "迅雷" || candidates[1].Provider != "SubtitleCat" {
 		t.Fatalf("existing sources after AVSubtitles failure = %+v", candidates)
 	}

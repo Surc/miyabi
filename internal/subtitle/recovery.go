@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ppxb/miyabi/internal/atomicfile"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	subtitlemeta "github.com/ppxb/miyabi/internal/domain/subtitle"
@@ -348,7 +349,7 @@ func (s *Service) syncFile(file *os.File) error {
 	if s.syncSubtitleFile != nil {
 		return s.syncSubtitleFile(file)
 	}
-	return file.Sync()
+	return atomicfile.Sync(file)
 }
 
 func (s *Service) syncInstalledSubtitle(root *os.Root, name, expected string) error {
@@ -359,7 +360,7 @@ func (s *Service) syncInstalledSubtitle(root *os.Root, name, expected string) er
 	if !info.Mode().IsRegular() || info.Size() > subtitlemeta.MaxFileSize {
 		return recoveryConflict()
 	}
-	file, err := root.Open(name)
+	file, err := atomicfile.OpenForSync(root, name)
 	if err != nil {
 		return err
 	}

@@ -41,7 +41,7 @@ test('subtitle settings expose the existing defaults, three sources, language pr
   expect(html).toContain('迅雷')
   expect(html).toContain('SubtitleCat')
   expect(html).toContain('AVSubtitles')
-  expect(html.match(/role="switch" aria-checked="true"/g)).toHaveLength(4)
+  expect(html.match(/<\w+(?=[^>]*role="switch")(?=[^>]*aria-checked="true")/g)).toHaveLength(4)
   expect(html).toContain('字幕语言偏好')
   expect(html).toContain('测试字幕的番号')
   expect(html).toContain('自动下载关闭时也可测试')
@@ -86,7 +86,7 @@ test('disabled sources stay disabled and show why a manual test is unavailable',
     }
   } as ReturnType<typeof useSubtitleConfig>)
   const html = renderToStaticMarkup(<SubtitleSection />)
-  expect(html.match(/role="switch" aria-checked="false"/g)).toHaveLength(4)
+  expect(html.match(/<\w+(?=[^>]*role="switch")(?=[^>]*aria-checked="false")/g)).toHaveLength(4)
   expect(html).toContain('请至少启用一个字幕源后再测试')
 })
 
